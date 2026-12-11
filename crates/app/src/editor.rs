@@ -2,7 +2,7 @@
 
 use crate::{
     assets::Icon,
-    ingest::{Ingest, IngestState, PersonState, SnapshotFace, Stats},
+    ingest::{FaceState, Ingest, IngestState, PersonState, SnapshotFace, Stats},
     state::{self, FaceSize, Saved},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
@@ -11,11 +11,13 @@ use crewcam_decode::PreviewFrame;
 use crewcam_face::Embedding;
 use crewcam_layout::{
     Aspect, CANVAS, LayoutKind, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
-    order::{self, DropAction, OfflinePolicy, SortMode, Source},
+    order::{self, DropAction, SortMode, Source},
 };
 use crewcam_output::{Layout as OutputLayout, OutputState, Shape, Slot as OutputSlot};
 use crewcam_source_soop::{Broadcast, LookupError, SoopClient, parse_station};
-use gpui::{Context, Entity, RenderImage, SharedString, Subscription, Window, prelude::*};
+use gpui::{
+    Context, Entity, Focusable, RenderImage, SharedString, Subscription, Window, prelude::*,
+};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 /// How often live status is refreshed.
@@ -87,12 +89,19 @@ pub struct Editor {
     pub sources: Vec<Source>,
     pub status: HashMap<String, SourceStatus>,
     pub sort: SortMode,
-    pub offline: OfflinePolicy,
     pub layout: SlotLayout,
     pub selected: Option<String>,
     pub theme_mode: ThemeMode,
     pub input: Entity<TextInput>,
     pub input_error: Option<SharedString>,
+    /// The add-a-source field is open in the source panel.
+    pub adding: bool,
+    /// Source being renamed, and its name field.
+    pub renaming: Option<String>,
+    pub rename_input: Entity<TextInput>,
+    /// The how-to shown after pressing start.
+    pub guide: bool,
+    pub skip_guide: bool,
     /// Receive video for live sources.
     pub receive: bool,
     pub face_follow: bool,
@@ -125,12 +134,22 @@ impl Editor {
             input.leading = Some(Icon::Search);
             input
         });
+        let rename_input =
+            cx.new(|cx| TextInput::new("비우면 SOOP 닉네임으로 돌아가요", theme, cx));
 
         let subscriptions = vec![
             cx.subscribe(
                 &input,
                 |this: &mut Self, _, event: &InputEvent, cx| match event {
                     InputEvent::Submit(text) => this.add_from_input(text.clone(), cx),
+                    InputEvent::Cancel => this.close_add(cx),
+                },
+            ),
+            cx.subscribe(
+                &rename_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(text) => this.finish_rename(text.clone(), cx),
+                    InputEvent::Cancel => this.cancel_rename(cx),
                 },
             ),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
@@ -149,17 +168,22 @@ impl Editor {
         let mut sources = saved.sources;
         // Live state is never trusted from disk; it is refreshed right away.
         sources.iter_mut().for_each(|s| s.live = false);
+        let adding = sources.is_empty();
 
         let mut editor = Self {
             sources,
             status,
             sort: saved.sort,
-            offline: saved.offline,
             layout: saved.layout,
             selected: None,
             theme_mode: saved.theme,
+            adding,
             input,
             input_error: None,
+            renaming: None,
+            rename_input,
+            guide: false,
+            skip_guide: saved.skip_guide,
             receive: saved.receive,
             face_follow: saved.face_follow,
             face_size: saved.face_size,
@@ -198,7 +222,6 @@ impl Editor {
         let saved = Saved {
             sources: self.sources.clone(),
             sort: self.sort,
-            offline: self.offline,
             layout: self.layout.clone(),
             theme: self.theme_mode,
             next_seq: self.next_seq,
@@ -207,6 +230,7 @@ impl Editor {
             face_size: self.face_size,
             spout: self.spout,
             targets: self.targets.clone(),
+            skip_guide: self.skip_guide,
         };
         if let Err(e) = state::save(&saved) {
             eprintln!("crewcam: failed to save state: {e}");
@@ -263,7 +287,7 @@ impl Editor {
         };
         let (w, h) = CANVAS;
         let display = order::sorted(&self.sources, self.sort);
-        let air = order::on_air(&display, self.offline);
+        let air = order::on_air(&display);
         let slots = air
             .iter()
             .zip(crewcam_layout::compute(&self.layout, air.len()))
@@ -399,11 +423,6 @@ impl Editor {
         self.changed(cx);
     }
 
-    pub fn set_receive(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.receive = on;
-        self.changed(cx);
-    }
-
     /// Name of the face detector the workers use, once one is running.
     pub fn face_detector(&self) -> Option<&'static str> {
         if !self.face_follow {
@@ -424,6 +443,15 @@ impl Editor {
 
     pub fn ingest_view(&self, id: &str) -> Option<&IngestView> {
         self.ingest_views.get(id)
+    }
+
+    /// Received, but left out of the output because no face is in view.
+    pub fn faceless(&self, id: &str) -> bool {
+        self.face_follow
+            && self.ingest_view(id).is_some_and(|v| {
+                v.state == IngestState::Receiving
+                    && matches!(v.stats.face, FaceState::Starting | FaceState::NotFound)
+            })
     }
 
     /// Picks up new previews and stats from the workers.
@@ -524,6 +552,7 @@ impl Editor {
             live: false,
             added_seq: self.next_seq,
             visible: true,
+            renamed: false,
         });
         self.next_seq += 1;
         self.status
@@ -533,10 +562,94 @@ impl Editor {
         self.lookup(station.id, true, cx);
     }
 
+    /// Opens the add-a-source field in the source panel and focuses it.
+    pub fn open_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.adding = true;
+        self.input_error = None;
+        let focus = self.input.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_add(&mut self, cx: &mut Context<Self>) {
+        self.adding = false;
+        self.input_error = None;
+        self.input.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    }
+
+    // ---- renaming -------------------------------------------------------------
+
+    pub fn start_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.sources.iter().find(|s| s.id == id) else {
+            return;
+        };
+        let name = s.name.clone();
+        self.renaming = Some(id.to_string());
+        self.rename_input
+            .update(cx, |input, cx| input.set_text(name, cx));
+        let focus = self.rename_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Saves the new name; an empty one goes back to the SOOP nickname.
+    pub fn finish_rename(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(id) = self.renaming.take() else {
+            return;
+        };
+        let name = text.trim().to_string();
+        if let Some(s) = self.sources.iter_mut().find(|s| s.id == id) {
+            if name.is_empty() {
+                s.renamed = false;
+                s.name = s.id.clone();
+                self.lookup(id, false, cx);
+            } else {
+                s.renamed = true;
+                s.name = name;
+            }
+        }
+        self.changed(cx);
+    }
+
+    pub fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.renaming = None;
+        cx.notify();
+    }
+
+    // ---- start / stop -----------------------------------------------------------
+
+    /// Starts receiving and sending to OBS, with the how-to unless turned off.
+    pub fn start(&mut self, cx: &mut Context<Self>) {
+        self.receive = true;
+        self.spout = true;
+        self.guide = !self.skip_guide;
+        self.changed(cx);
+    }
+
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.receive = false;
+        self.spout = false;
+        self.changed(cx);
+    }
+
+    pub fn close_guide(&mut self, cx: &mut Context<Self>) {
+        self.guide = false;
+        cx.notify();
+    }
+
+    pub fn toggle_skip_guide(&mut self, cx: &mut Context<Self>) {
+        self.skip_guide = !self.skip_guide;
+        self.changed(cx);
+    }
+
     pub fn remove_source(&mut self, id: &str, cx: &mut Context<Self>) {
         self.sources.retain(|s| s.id != id);
         self.status.remove(id);
         self.targets.remove(id);
+        if self.renaming.as_deref() == Some(id) {
+            self.renaming = None;
+        }
         self.ingest.set_target(id, None);
         if self.selected.as_deref() == Some(id) {
             self.selected = None;
@@ -576,7 +689,9 @@ impl Editor {
         };
         let status = match result {
             Ok(st) => {
-                if let Some(nick) = st.nickname {
+                if let Some(nick) = st.nickname
+                    && !self.sources[ix].renamed
+                {
                     self.sources[ix].name = nick;
                 }
                 match st.broadcast {
@@ -629,11 +744,6 @@ impl Editor {
 
     pub fn set_sort(&mut self, sort: SortMode, cx: &mut Context<Self>) {
         self.sort = sort;
-        self.changed(cx);
-    }
-
-    pub fn set_offline(&mut self, policy: OfflinePolicy, cx: &mut Context<Self>) {
-        self.offline = policy;
         self.changed(cx);
     }
 

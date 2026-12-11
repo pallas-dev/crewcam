@@ -95,8 +95,8 @@ fn main() {
     let end = Instant::now() + Duration::from_secs(secs);
     let mut last_print = Instant::now();
     while Instant::now() < end {
-        output.submit_cpu("a", &frame, [0.0, 0.0, 1.0, 1.0]);
-        output.submit_cpu("b", &frame, [0.0, 0.0, 0.5, 0.5]);
+        output.submit_cpu("a", &frame, Some([0.0, 0.0, 1.0, 1.0]));
+        output.submit_cpu("b", &frame, Some([0.0, 0.0, 0.5, 0.5]));
         std::thread::sleep(Duration::from_millis(16));
         if last_print.elapsed() > Duration::from_secs(2) {
             last_print = Instant::now();

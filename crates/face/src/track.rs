@@ -155,6 +155,13 @@ impl Tracker {
         }
     }
 
+    /// Jumps straight to the next crop instead of easing there (e.g. when a
+    /// hidden slot shows again, so it does not zoom in on air).
+    pub fn snap(&mut self) {
+        self.goal = None;
+        self.current = None;
+    }
+
     /// Whether a face is being followed at time `t`.
     pub fn has_face(&self, t: f64) -> bool {
         self.followed.is_some_and(|f| t - f.last_seen < RELEASE)

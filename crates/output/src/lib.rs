@@ -86,6 +86,8 @@ struct Feed {
     texture: Option<SourceTexture>,
     /// Normalized x, y, w, h.
     crop: [f32; 4],
+    /// Not drawn (no face to show).
+    hidden: bool,
 }
 
 struct Inner {
@@ -195,6 +197,7 @@ impl Output {
                     Arc::new(Mutex::new(Feed {
                         texture: None,
                         crop: [0.0, 0.0, 1.0, 1.0],
+                        hidden: false,
                     }))
                 })
                 .clone(),
@@ -213,8 +216,14 @@ impl Output {
         feed.texture.clone()
     }
 
-    /// Takes a GPU-decoded frame of `source` and its crop (normalized x, y, w, h).
-    pub fn submit_gpu(&self, source: &str, frame: &GpuFrame<'_>, crop: [f32; 4]) {
+    /// Runs `write` with `source`'s feed and crop when its frame is to be
+    /// shown; a `None` crop hides the slot instead.
+    fn with_feed(
+        &self,
+        source: &str,
+        crop: Option<[f32; 4]>,
+        write: impl FnOnce(&mut Feed, [f32; 4]),
+    ) {
         if !self.wants(source) {
             return;
         }
@@ -222,27 +231,37 @@ impl Output {
             return;
         };
         let Ok(mut feed) = feed.lock() else { return };
-        if let Some(tex) = self.texture_for(&mut feed, frame.width, frame.height) {
-            tex.copy_from(self.inner.gpu.context(), frame);
-            feed.crop = crop;
+        let hidden = crop.is_none();
+        if feed.hidden != hidden {
+            feed.hidden = hidden;
             self.inner.dirty.store(true, Ordering::Relaxed);
+        }
+        if let Some(crop) = crop {
+            write(&mut feed, crop);
         }
     }
 
+    /// Takes a GPU-decoded frame of `source` and its crop (normalized x, y,
+    /// w, h); `None` hides the slot.
+    pub fn submit_gpu(&self, source: &str, frame: &GpuFrame<'_>, crop: Option<[f32; 4]>) {
+        self.with_feed(source, crop, |feed, crop| {
+            if let Some(tex) = self.texture_for(feed, frame.width, frame.height) {
+                tex.copy_from(self.inner.gpu.context(), frame);
+                feed.crop = crop;
+                self.inner.dirty.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+
     /// Takes a CPU frame of `source` (software decoding) and its crop.
-    pub fn submit_cpu(&self, source: &str, frame: &Nv12<'_>, crop: [f32; 4]) {
-        if !self.wants(source) {
-            return;
-        }
-        let Some(feed) = self.feed(source) else {
-            return;
-        };
-        let Ok(mut feed) = feed.lock() else { return };
-        if let Some(tex) = self.texture_for(&mut feed, frame.width, frame.height) {
-            tex.upload(self.inner.gpu.context(), frame);
-            feed.crop = crop;
-            self.inner.dirty.store(true, Ordering::Relaxed);
-        }
+    pub fn submit_cpu(&self, source: &str, frame: &Nv12<'_>, crop: Option<[f32; 4]>) {
+        self.with_feed(source, crop, |feed, crop| {
+            if let Some(tex) = self.texture_for(feed, frame.width, frame.height) {
+                tex.upload(self.inner.gpu.context(), frame);
+                feed.crop = crop;
+                self.inner.dirty.store(true, Ordering::Relaxed);
+            }
+        });
     }
 }
 
@@ -318,6 +337,9 @@ fn render_loop(inner: Arc<Inner>) {
                     .iter()
                     .filter_map(|slot| {
                         let feed = feeds.get(&slot.source)?.lock().ok()?;
+                        if feed.hidden {
+                            return None;
+                        }
                         Some(Draw {
                             dst: [slot.x, slot.y, slot.w, slot.h],
                             crop: feed.crop,

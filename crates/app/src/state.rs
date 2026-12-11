@@ -3,7 +3,7 @@
 use crate::theme::ThemeMode;
 use crewcam_layout::{
     SlotLayout,
-    order::{OfflinePolicy, SortMode, Source},
+    order::{SortMode, Source},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,7 +14,6 @@ use std::{collections::HashMap, fs, io, path::PathBuf};
 pub struct Saved {
     pub sources: Vec<Source>,
     pub sort: SortMode,
-    pub offline: OfflinePolicy,
     /// Arrangement and look of the slots.
     pub layout: SlotLayout,
     pub theme: ThemeMode,
@@ -28,6 +27,8 @@ pub struct Saved {
     pub spout: bool,
     /// Picked person per source: their face feature (SFace, 128 numbers).
     pub targets: HashMap<String, Vec<f32>>,
+    /// Don't show the how-to when starting.
+    pub skip_guide: bool,
 }
 
 impl Default for Saved {
@@ -35,7 +36,6 @@ impl Default for Saved {
         Self {
             sources: Vec::new(),
             sort: SortMode::Manual,
-            offline: OfflinePolicy::Hide,
             layout: SlotLayout::default(),
             theme: ThemeMode::System,
             next_seq: 0,
@@ -44,6 +44,7 @@ impl Default for Saved {
             face_size: FaceSize::Medium,
             spout: true,
             targets: HashMap::new(),
+            skip_guide: false,
         }
     }
 }
@@ -110,7 +111,8 @@ pub fn load() -> Saved {
 /// Reads saved state, carrying over the slot layout from the older format
 /// that kept several presets (landscape ones only: the canvas no longer turns).
 fn parse(text: &str) -> serde_json::Result<Saved> {
-    let mut v: Value = serde_json::from_str(text)?;
+    // Editors on Windows like to save with a byte-order mark.
+    let mut v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
     if let Some(obj) = v.as_object_mut()
         && !obj.contains_key("layout")
         && let Some(Value::Array(presets)) = obj.remove("presets")
@@ -179,5 +181,20 @@ mod tests {
         s.layout.names = false;
         let back = parse(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.layout, s.layout);
+    }
+
+    #[test]
+    fn renamed_sources_and_the_guide_choice_persist() {
+        let old = r#"{"sources":[{"id":"abc","name":"abc","live":true,"added_seq":1,"visible":true}],"offline":"keep"}"#;
+        let mut s = parse(old).unwrap();
+        assert!(!s.sources[0].renamed);
+        assert!(!s.skip_guide);
+        s.sources[0].name = "민교".into();
+        s.sources[0].renamed = true;
+        s.skip_guide = true;
+        let back = parse(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.sources[0].name, "민교");
+        assert!(back.sources[0].renamed);
+        assert!(back.skip_guide);
     }
 }

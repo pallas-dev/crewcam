@@ -22,6 +22,7 @@ use crewcam_source_soop::{
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -206,7 +207,7 @@ impl Ingest {
         };
         let output = gpu
             .clone()
-            .map(|gpu| Arc::new(Output::start(gpu, SENDER_NAME)));
+            .map(|gpu| Arc::new(Output::start(gpu, sender_name())));
         Self {
             workers: HashMap::new(),
             ports: Arc::default(),
@@ -330,6 +331,18 @@ impl WorkerCtx {
 }
 
 /// Sleeps up to `d`, waking early when stopped.
+/// Spout sender name: `CREWCAM_SPOUT_NAME` if set (to run a second copy
+/// next to one that already sends), otherwise [`SENDER_NAME`].
+pub fn sender_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::var("CREWCAM_SPOUT_NAME")
+            .ok()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| SENDER_NAME.to_string())
+    })
+}
+
 fn nap(stop: &AtomicBool, d: Duration) {
     let end = Instant::now() + d;
     while !stop.load(Ordering::Relaxed) && Instant::now() < end {
@@ -391,9 +404,9 @@ pub enum PersonState {
     /// Nobody picked: follows the biggest face.
     #[default]
     Auto,
-    /// The picked person is in view; how alike (0..1).
+    /// The priority face is in view; how alike (0..1).
     Matched(f32),
-    /// The picked person is not in view.
+    /// The priority face is not in view; whoever is gets shown.
     Searching,
     /// Face recognition could not start.
     Unavailable(String),
@@ -594,9 +607,10 @@ fn detect_loop(
                             set_person(&shared, PersonState::Matched(sim));
                             vec![rect]
                         }
+                        // The priority face is not in view: show whoever is.
                         None => {
                             set_person(&shared, PersonState::Searching);
-                            Vec::new()
+                            faces.iter().map(|f| f.rect).collect()
                         }
                     }
                 }
@@ -605,7 +619,10 @@ fn detect_loop(
                 None => {
                     let next = locked.and_then(|l| nearest(l, faces.iter().map(|f| f.rect)));
                     locked = next;
-                    next.into_iter().collect()
+                    match next {
+                        Some(r) => vec![r],
+                        None => faces.iter().map(|f| f.rect).collect(),
+                    }
                 }
             },
         };
@@ -713,6 +730,8 @@ struct Follow {
     last_identify: Option<Instant>,
     /// Crop of the latest decoded frame, normalized.
     crop: Rect,
+    /// Whether the slot is on air: hidden while face following finds nobody.
+    shown: bool,
 }
 
 impl Default for Follow {
@@ -724,6 +743,7 @@ impl Default for Follow {
             last_sent: None,
             last_identify: None,
             crop: Rect::FULL,
+            shown: false,
         }
     }
 }
@@ -834,7 +854,12 @@ fn session(
                             let aspect = frame.width as f32 / frame.height.max(1) as f32;
                             let crop = update_crop(ctx, face, &mut follow.borrow_mut(), aspect, t);
                             if let Some(out) = output {
-                                out.submit_gpu(&ctx.id, &frame, [crop.x, crop.y, crop.w, crop.h]);
+                                let shown = follow.borrow().shown;
+                                out.submit_gpu(
+                                    &ctx.id,
+                                    &frame,
+                                    shown.then_some([crop.x, crop.y, crop.w, crop.h]),
+                                );
                             }
                         },
                         &mut |frame: Nv12<'_>, pts| {
@@ -849,7 +874,11 @@ fn session(
                             }
                             let crop = follow.crop;
                             if let Some(out) = cpu_output {
-                                out.submit_cpu(&ctx.id, &frame, [crop.x, crop.y, crop.w, crop.h]);
+                                out.submit_cpu(
+                                    &ctx.id,
+                                    &frame,
+                                    follow.shown.then_some([crop.x, crop.y, crop.w, crop.h]),
+                                );
                             }
                             if preview_due {
                                 preview = Some(make_preview(ctx, crop, &frame, pts));
@@ -937,9 +966,18 @@ fn update_crop(
             follow.tracker.update(&faces, frame_aspect, at);
             follow.fed = at;
         }
+        // Nobody in view: the slot goes off air rather than showing the whole
+        // frame. Without a working detector there is no telling, so it stays.
+        let blind = face.is_none_or(|fw| matches!(fw.status.lock().as_deref(), Ok(Some(Err(_)))));
+        let shown = blind || follow.tracker.has_face(t);
+        if shown && !follow.shown {
+            follow.tracker.snap();
+        }
+        follow.shown = shown;
         follow.tracker.framing.face_height = ctx.settings.face_height();
         follow.tracker.crop(aspect, frame_aspect, t)
     } else {
+        follow.shown = true;
         follow.center.crop(aspect, frame_aspect, t)
     };
     follow.crop = crop;

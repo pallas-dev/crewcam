@@ -16,6 +16,9 @@ pub struct Source {
     pub added_seq: u64,
     /// Whether the user wants this source in the output.
     pub visible: bool,
+    /// The user named it themselves; SOOP lookups leave the name alone.
+    #[serde(default)]
+    pub renamed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -32,17 +35,6 @@ pub enum SortMode {
     Added,
     /// Live sources first, otherwise manual order.
     LiveFirst,
-}
-
-/// What happens to a visible source whose broadcast is offline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OfflinePolicy {
-    /// Drop it from the layout so the others close the gap.
-    #[default]
-    Hide,
-    /// Keep its slot (shown as offline).
-    Keep,
 }
 
 fn name_key(s: &Source) -> String {
@@ -64,12 +56,13 @@ pub fn sorted(sources: &[Source], mode: SortMode) -> Vec<&Source> {
     out
 }
 
-/// The sources that get a slot, in slot order.
-pub fn on_air<'a>(display: &[&'a Source], policy: OfflinePolicy) -> Vec<&'a Source> {
+/// The sources that get a slot, in slot order: shown and live (offline
+/// broadcasts always make room for the others).
+pub fn on_air<'a>(display: &[&'a Source]) -> Vec<&'a Source> {
     display
         .iter()
         .copied()
-        .filter(|s| s.visible && (s.live || policy == OfflinePolicy::Keep))
+        .filter(|s| s.visible && s.live)
         .collect()
 }
 
@@ -121,6 +114,7 @@ mod tests {
             live,
             added_seq: seq,
             visible: true,
+            renamed: false,
         }
     }
 
@@ -174,15 +168,11 @@ mod tests {
     }
 
     #[test]
-    fn offline_policy() {
+    fn hidden_and_offline_sources_get_no_slot() {
         let mut s = sample();
         s[0].visible = false;
         let d = sorted(&s, SortMode::Manual);
-        assert_eq!(ids(&on_air(&d, OfflinePolicy::Hide)), ["doyun", "kiwi"]);
-        assert_eq!(
-            ids(&on_air(&d, OfflinePolicy::Keep)),
-            ["doyun", "aria", "kiwi"]
-        );
+        assert_eq!(ids(&on_air(&d)), ["doyun", "kiwi"]);
     }
 
     #[test]

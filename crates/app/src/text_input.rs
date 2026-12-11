@@ -32,7 +32,8 @@ actions!(
         Paste,
         Cut,
         Copy,
-        Submit
+        Submit,
+        Cancel
     ]
 );
 
@@ -54,11 +55,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", Home, Some(CONTEXT)),
         KeyBinding::new("end", End, Some(CONTEXT)),
         KeyBinding::new("enter", Submit, Some(CONTEXT)),
+        KeyBinding::new("escape", Cancel, Some(CONTEXT)),
     ]);
 }
 
 pub enum InputEvent {
     Submit(String),
+    /// Escape pressed.
+    Cancel,
 }
 
 pub struct TextInput {
@@ -100,6 +104,15 @@ impl TextInput {
         self.content.to_string()
     }
 
+    /// Replaces the text and selects all of it, ready to be typed over.
+    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.content = text.into();
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.content = "".into();
         self.selected_range = 0..0;
@@ -114,6 +127,12 @@ impl TextInput {
             return;
         }
         cx.emit(InputEvent::Submit(self.content.to_string()));
+    }
+
+    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_none() {
+            cx.emit(InputEvent::Cancel);
+        }
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -714,6 +733,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::cancel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
