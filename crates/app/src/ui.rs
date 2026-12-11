@@ -5,6 +5,7 @@
 //! errors. Every color comes from [`Theme`].
 
 use crate::{
+    assets::{Icon, LOGO, icon},
     editor::{Editor, IngestView, REFRESH_EVERY, SourceStatus},
     ingest::{FaceState, IngestState},
     state::FaceSize,
@@ -15,8 +16,8 @@ use crewcam_layout::{
     order::{self, DropAction, OfflinePolicy, SortMode},
 };
 use gpui::{
-    Context, Div, ElementId, Entity, FontWeight, ObjectFit, Pixels, Point, SharedString, Stateful,
-    Window, div, img, prelude::*, px, rgb, rgba, transparent_black,
+    AnyView, Context, Div, ElementId, Entity, FontWeight, ObjectFit, Pixels, Point, SharedString,
+    Stateful, Window, div, img, prelude::*, px, rgb, rgba, transparent_black,
 };
 
 /// Payload while dragging a row in the source list (reorders).
@@ -86,6 +87,30 @@ fn card(t: &Theme) -> Div {
         .when(t.is_dark, |d| d.border_1().border_color(rgb(t.border)))
 }
 
+/// Hover hint, Toss style: dark gray bubble with white text.
+struct Tooltip {
+    text: SharedString,
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(8.0))
+            .bg(rgb(0x333D4B))
+            .text_color(rgb(0xFFFFFF))
+            .text_size(size::tiny())
+            .font_family(font())
+            .child(self.text.clone())
+    }
+}
+
+/// Builder for `.tooltip(...)`.
+fn tip(text: &'static str) -> impl Fn(&mut Window, &mut gpui::App) -> AnyView + 'static {
+    move |_, cx| cx.new(|_| Tooltip { text: text.into() }).into()
+}
+
 /// Choice chip: gray fill, tinted blue when selected.
 fn chip(
     t: &Theme,
@@ -93,6 +118,7 @@ fn chip(
     label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
+    let fg = if on { t.accent_weak_text } else { t.text_sub };
     let base = div()
         .id(id)
         .h(px(32.0))
@@ -101,19 +127,18 @@ fn chip(
         .flex_none()
         .items_center()
         .justify_center()
+        .gap_1p5()
         .rounded(px(8.0))
         .text_size(size::caption())
+        .text_color(rgb(fg))
         .cursor_pointer()
         .child(label.into());
     if on {
         base.bg(rgb(t.accent_weak))
-            .text_color(rgb(t.accent_weak_text))
             .font_weight(FontWeight::SEMIBOLD)
     } else {
         let hover = t.fill_hover;
-        base.bg(rgb(t.fill))
-            .text_color(rgb(t.text_sub))
-            .hover(move |s| s.bg(rgb(hover)))
+        base.bg(rgb(t.fill)).hover(move |s| s.bg(rgb(hover)))
     }
 }
 
@@ -131,9 +156,12 @@ fn segmented(t: &Theme) -> Div {
 fn segment(
     t: &Theme,
     id: impl Into<ElementId>,
+    leading: Option<Icon>,
     label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
+    let fg = if on { t.text } else { t.text_muted };
+    let label: SharedString = label.into();
     let base = div()
         .id(id)
         .h(px(28.0))
@@ -141,19 +169,20 @@ fn segment(
         .flex()
         .items_center()
         .justify_center()
+        .gap_1p5()
         .rounded(px(8.0))
         .text_size(size::caption())
+        .text_color(rgb(fg))
         .cursor_pointer()
-        .child(label.into());
+        .when_some(leading, |d, i| d.child(icon(i, px(16.0), fg)))
+        .when(!label.is_empty(), |d| d.child(label));
     if on {
         base.bg(rgb(t.elevated))
             .shadow(t.raised_shadow())
-            .text_color(rgb(t.text))
             .font_weight(FontWeight::SEMIBOLD)
     } else {
-        let hover = t.text;
-        base.text_color(rgb(t.text_muted))
-            .hover(move |s| s.text_color(rgb(hover)))
+        let hover = t.fill_hover;
+        base.hover(move |s| s.bg(rgb(hover)))
     }
 }
 
@@ -161,16 +190,19 @@ fn segment(
 fn primary_button(
     t: &Theme,
     id: impl Into<ElementId>,
+    leading: Icon,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
     let hover = t.accent_hover;
     div()
         .id(id)
         .h(px(40.0))
-        .px(px(18.0))
+        .pl(px(14.0))
+        .pr(px(18.0))
         .flex()
         .flex_none()
         .items_center()
+        .gap_1p5()
         .rounded(px(8.0))
         .bg(rgb(t.accent))
         .text_color(rgb(t.on_accent))
@@ -178,38 +210,79 @@ fn primary_button(
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
+        .child(icon(leading, px(18.0), t.on_accent))
         .child(label.into())
 }
 
-/// Small gray button for row actions.
-fn small_button(
+/// Square icon-only button (gray fill) with a tooltip.
+fn icon_button(
     t: &Theme,
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
+    glyph: Icon,
+    tooltip: &'static str,
 ) -> Stateful<Div> {
     let hover = t.fill_hover;
     div()
         .id(id)
-        .h(px(28.0))
-        .min_w(px(28.0))
-        .px(px(8.0))
+        .size(px(28.0))
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
         .rounded(px(8.0))
         .bg(rgb(t.fill))
-        .text_color(rgb(t.text_sub))
-        .text_size(size::tiny())
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
-        .child(label.into())
+        .tooltip(tip(tooltip))
+        .child(icon(glyph, px(16.0), t.text_sub))
+}
+
+/// Layout choice: a picture of the layout over its name.
+fn kind_tile(t: &Theme, i: usize, kind: LayoutKind, on: bool) -> Stateful<Div> {
+    let fg = if on { t.accent_weak_text } else { t.text_sub };
+    let hover = t.fill_hover;
+    div()
+        .id(("kind", i))
+        .flex_1()
+        .h(px(60.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .rounded(px(10.0))
+        .text_size(size::tiny())
+        .text_color(rgb(fg))
+        .cursor_pointer()
+        .child(icon(kind_icon(kind), px(24.0), fg))
+        .child(kind_label(kind))
+        .map(|d| {
+            if on {
+                d.bg(rgb(t.accent_weak)).font_weight(FontWeight::SEMIBOLD)
+            } else {
+                d.bg(rgb(t.fill)).hover(move |s| s.bg(rgb(hover)))
+            }
+        })
+}
+
+/// Icon in a rounded tinted square, as list items lead with in Toss.
+fn icon_tile(glyph: Icon, bg: u32, fg: u32) -> Div {
+    div()
+        .size(px(36.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(10.0))
+        .bg(rgb(bg))
+        .child(icon(glyph, px(20.0), fg))
 }
 
 /// On/off switch with a label.
 fn switch(
     t: &Theme,
     id: impl Into<ElementId>,
+    leading: Option<Icon>,
     label: impl Into<SharedString>,
     on: bool,
 ) -> Stateful<Div> {
@@ -220,6 +293,9 @@ fn switch(
         .items_center()
         .gap_2()
         .cursor_pointer()
+        .when_some(leading, |d, i| {
+            d.child(icon(i, px(18.0), t.text_sub)).gap_1p5()
+        })
         .child(
             div()
                 .text_size(size::caption())
@@ -285,6 +361,16 @@ fn badge(text: impl Into<SharedString>, bg: u32, fg: u32) -> Div {
 
 fn divider(t: &Theme) -> Div {
     div().h(px(1.0)).flex_none().bg(rgb(t.border))
+}
+
+fn kind_icon(kind: LayoutKind) -> Icon {
+    match kind {
+        LayoutKind::Bottom => Icon::LayoutBottom,
+        LayoutKind::Top => Icon::LayoutTop,
+        LayoutKind::Left => Icon::LayoutLeft,
+        LayoutKind::Right => Icon::LayoutRight,
+        LayoutKind::Grid => Icon::LayoutGrid,
+    }
 }
 
 fn kind_label(kind: LayoutKind) -> &'static str {
@@ -409,9 +495,9 @@ impl Editor {
 
     fn top_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let modes = [
-            (ThemeMode::System, "시스템"),
-            (ThemeMode::Light, "라이트"),
-            (ThemeMode::Dark, "다크"),
+            (ThemeMode::System, Icon::Monitor, "시스템 설정 따르기"),
+            (ThemeMode::Light, Icon::Sun, "라이트 모드"),
+            (ThemeMode::Dark, Icon::Moon, "다크 모드"),
         ];
         let input = self.input.clone();
 
@@ -435,7 +521,7 @@ impl Editor {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().size(px(10.0)).rounded_full().bg(rgb(t.accent)))
+                            .child(img(LOGO).size(px(28.0)).flex_none())
                             .child(
                                 div()
                                     .text_size(px(18.0))
@@ -451,31 +537,40 @@ impl Editor {
                             .items_center()
                             .gap_2()
                             .child(div().flex_1().min_w_0().child(self.input.clone()))
-                            .child(primary_button(t, "add", "추가").on_click(cx.listener(
-                                move |this, _, _, cx| {
+                            .child(primary_button(t, "add", Icon::Plus, "추가").on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     let text = input.read(cx).text();
                                     this.add_from_input(text, cx);
-                                },
-                            ))),
+                                }),
+                            )),
                     )
                     .child(
                         div()
-                            .w(px(INSPECTOR_W))
                             .flex_none()
                             .flex()
                             .items_center()
-                            .justify_end()
                             .gap_4()
-                            .child(switch(t, "receive", "영상 수신", self.receive).on_click(
-                                cx.listener(|this, _, _, cx| this.set_receive(!this.receive, cx)),
-                            ))
+                            .child(
+                                switch(t, "receive", Some(Icon::Video), "영상 수신", self.receive)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_receive(!this.receive, cx)
+                                    })),
+                            )
                             .child(segmented(t).children(modes.into_iter().enumerate().map(
-                                |(i, (mode, label))| {
-                                    segment(t, ("theme", i), label, self.theme_mode == mode)
-                                        .px(px(10.0))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_theme_mode(mode, cx)
-                                        }))
+                                |(i, (mode, glyph, label))| {
+                                    segment(
+                                        t,
+                                        ("theme", i),
+                                        Some(glyph),
+                                        "",
+                                        self.theme_mode == mode,
+                                    )
+                                    .w(px(34.0))
+                                    .px_0()
+                                    .tooltip(tip(label))
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| this.set_theme_mode(mode, cx),
+                                    ))
                                 },
                             ))),
                     ),
@@ -485,6 +580,10 @@ impl Editor {
                     div()
                         .pb_2()
                         .pl(px(SOURCE_PANEL_W - BODY_PAD + 12.0))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(icon(Icon::Alert, px(16.0), t.error))
                         .text_size(size::caption())
                         .text_color(rgb(t.error))
                         .child(err),
@@ -611,12 +710,20 @@ impl Editor {
                         ),
                 )
                 .child(
-                    small_button(t, ("vis", i), if s.visible { "표시" } else { "숨김" }).on_click(
-                        cx.listener(move |this, _, _, cx| this.toggle_visible(&vis_id, cx)),
-                    ),
+                    icon_button(
+                        t,
+                        ("vis", i),
+                        if s.visible { Icon::Eye } else { Icon::EyeOff },
+                        if s.visible {
+                            "화면에 표시 중 (눌러서 숨기기)"
+                        } else {
+                            "숨김 (눌러서 표시)"
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_visible(&vis_id, cx))),
                 )
                 .child(
-                    small_button(t, ("del", i), "✕").on_click(
+                    icon_button(t, ("del", i), Icon::Close, "소스 삭제").on_click(
                         cx.listener(move |this, _, _, cx| this.remove_source(&del_id, cx)),
                     ),
                 )
@@ -639,17 +746,34 @@ impl Editor {
                     .items_center()
                     .justify_between()
                     .child(heading("소스"))
-                    .child(caption(
-                        t,
-                        format!("{}명 중 {}명 송출", self.sources.len(), air.len()),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(caption(
+                                t,
+                                format!("{}명 중 {}명 송출", self.sources.len(), air.len()),
+                            ))
+                            .child(
+                                icon_button(t, "refresh", Icon::Refresh, "방송 상태 지금 새로고침")
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh_all(cx))),
+                            ),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(caption(t, "정렬"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(icon(Icon::Sort, px(14.0), t.text_muted))
+                            .child(caption(t, "정렬")),
+                    )
                     .child(div().flex().flex_wrap().gap_1p5().children(
                         sorts.into_iter().enumerate().map(|(i, (mode, label))| {
                             chip(t, ("sort", i), label, self.sort == mode).on_click(
@@ -671,6 +795,12 @@ impl Editor {
                         .text_size(size::caption())
                         .text_color(rgb(t.text_muted))
                         .line_height(px(20.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .text_center()
+                        .child(icon(Icon::Users, px(32.0), t.text_faint))
                         .child("아직 소스가 없어요. 위 입력칸에 방송국 URL이나 아이디를 붙여넣고 Enter를 누르세요."),
                 )
             })
@@ -683,7 +813,7 @@ impl Editor {
                     .child(caption(t, "오프라인 방송"))
                     .child(segmented(t).children(offline.into_iter().enumerate().map(
                         |(i, (policy, label))| {
-                            segment(t, ("offline", i), label, self.offline == policy)
+                            segment(t, ("offline", i), None, label, self.offline == policy)
                                 .flex_1()
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| {
@@ -917,9 +1047,13 @@ impl Editor {
                         segmented(t)
                             .items_center()
                             .child(
-                                segment(t, "size-down", "−", false).px(px(10.0)).on_click(
-                                    cx.listener(|this, _, _, cx| this.nudge_size(-20.0, cx)),
-                                ),
+                                segment(t, "size-down", Some(Icon::Minus), "", false)
+                                    .w(px(28.0))
+                                    .px_0()
+                                    .tooltip(tip("슬롯 작게"))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.nudge_size(-20.0, cx)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -935,9 +1069,13 @@ impl Editor {
                                     }),
                             )
                             .child(
-                                segment(t, "size-up", "+", false).px(px(10.0)).on_click(
-                                    cx.listener(|this, _, _, cx| this.nudge_size(20.0, cx)),
-                                ),
+                                segment(t, "size-up", Some(Icon::Plus), "", false)
+                                    .w(px(28.0))
+                                    .px_0()
+                                    .tooltip(tip("슬롯 크게"))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.nudge_size(20.0, cx)),
+                                    ),
                             ),
                     ),
             )
@@ -962,6 +1100,9 @@ impl Editor {
                                 d.flex()
                                     .items_center()
                                     .justify_center()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(icon(Icon::Users, px(32.0), t.text_faint))
                                     .child(caption(t, "송출할 방송이 없어요"))
                             })
                             .children(slots),
@@ -975,16 +1116,34 @@ impl Editor {
                     .child(heading("프리셋"))
                     .child(
                         segmented(t)
-                            .child(segment(t, "tab-h", "가로형 16:9", landscape).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_orientation(Orientation::Landscape, cx)
-                                }),
-                            ))
-                            .child(segment(t, "tab-v", "세로형 9:16", !landscape).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_orientation(Orientation::Portrait, cx)
-                                }),
-                            )),
+                            .child(
+                                segment(
+                                    t,
+                                    "tab-h",
+                                    Some(Icon::Landscape),
+                                    "가로형 16:9",
+                                    landscape,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_orientation(Orientation::Landscape, cx)
+                                    },
+                                )),
+                            )
+                            .child(
+                                segment(
+                                    t,
+                                    "tab-v",
+                                    Some(Icon::Portrait),
+                                    "세로형 9:16",
+                                    !landscape,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.set_orientation(Orientation::Portrait, cx)
+                                    },
+                                )),
+                            ),
                     ),
             )
             .child(
@@ -1006,8 +1165,10 @@ impl Editor {
                         .text_color(rgb(accent))
                         .cursor_pointer()
                         .hover(move |d| d.bg(rgb(hover)))
+                        .gap_1()
                         .on_click(cx.listener(|this, _, _, cx| this.clone_preset(cx)))
-                        .child("+ 새 프리셋으로 저장"),
+                        .child(icon(Icon::Plus, px(16.0), accent))
+                        .child("새 프리셋으로 저장"),
                 ),
             )
     }
@@ -1037,11 +1198,12 @@ impl Editor {
             .and_then(|id| air.iter().position(|s| s.id == id))
             .map(|ix| (air[ix].name.clone(), air[ix].id.clone(), rects[ix]));
 
-        let output_row = |label: &'static str, value: &'static str| {
+        let output_row = |glyph: Icon, label: &'static str, value: &'static str| {
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_3()
+                .child(icon_tile(glyph, t.fill, t.text_sub))
                 .child(
                     div()
                         .flex_1()
@@ -1054,7 +1216,7 @@ impl Editor {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(label),
                         )
-                        .child(hint(t, value)),
+                        .child(hint(t, value).truncate()),
                 )
                 .child(badge("준비 중", t.fill, t.text_muted))
         };
@@ -1075,13 +1237,13 @@ impl Editor {
                     .flex_col()
                     .gap_2()
                     .child(caption(t, "배치"))
-                    .child(div().flex().flex_wrap().gap_1p5().children(
-                        kinds.into_iter().enumerate().map(|(i, kind)| {
-                            chip(t, ("kind", i), kind_label(kind), preset.kind == kind).on_click(
+                    .child(div().flex().gap_1p5().children(kinds.into_iter().enumerate().map(
+                        |(i, kind)| {
+                            kind_tile(t, i, kind, preset.kind == kind).on_click(
                                 cx.listener(move |this, _, _, cx| this.set_kind(kind, cx)),
                             )
-                        }),
-                    )),
+                        },
+                    ))),
             )
             .child(
                 div()
@@ -1094,6 +1256,7 @@ impl Editor {
                             segment(
                                 t,
                                 ("aspect", i),
+                                None,
                                 format!("{}:{}", aspect.w, aspect.h),
                                 preset.aspect == aspect,
                             )
@@ -1114,8 +1277,15 @@ impl Editor {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(heading("얼굴 맞춤"))
-                            .child(switch(t, "face", "", self.face_follow).on_click(
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon(Icon::FaceScan, px(20.0), t.text))
+                                    .child(heading("얼굴 맞춤")),
+                            )
+                            .child(switch(t, "face", None, "", self.face_follow).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.set_face_follow(!this.face_follow, cx)
                                 }),
@@ -1133,6 +1303,7 @@ impl Editor {
                                         segment(
                                             t,
                                             ("face-size", size as usize),
+                                            None,
                                             size.label(),
                                             self.face_size == size,
                                         )
@@ -1168,7 +1339,14 @@ impl Editor {
                             .p_4()
                             .rounded(px(12.0))
                             .bg(rgb(t.fill))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icon(Icon::Crop, px(16.0), t.accent))
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(name)),
+                            )
                             .child(caption(t, format!("ch.sooplive.co.kr/{id}")))
                             .child(caption(
                                 t,
@@ -1184,8 +1362,8 @@ impl Editor {
                     .flex_col()
                     .gap_3()
                     .child(heading("출력"))
-                    .child(output_row("OBS · Spout2", "crewcam-main"))
-                    .child(output_row("웹 소스", "http://localhost:7777/out/main")),
+                    .child(output_row(Icon::Broadcast, "OBS · Spout2", "crewcam-main"))
+                    .child(output_row(Icon::Globe, "웹 소스", "http://localhost:7777/out/main")),
             )
     }
 
@@ -1196,6 +1374,15 @@ impl Editor {
             .values()
             .filter(|s| matches!(s, SourceStatus::Checking))
             .count();
+        let faint = t.text_faint;
+        let item = move |glyph: Icon, text: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(icon(glyph, px(14.0), faint))
+                .child(text)
+        };
         let (w, h) = self.preset().orientation.canvas_size();
         div()
             .flex()
@@ -1223,25 +1410,42 @@ impl Editor {
             .when(checking > 0, |d| {
                 d.child(format!("SOOP 조회 중 {checking}"))
             })
-            .child(format!("{}초마다 상태 갱신", REFRESH_EVERY.as_secs()))
-            .child(format!("출력 {w}×{h} · {}", self.preset().name))
-            .child(if !self.receive {
-                "영상 수신 꺼짐".to_string()
-            } else {
-                let (n, mbps, hardware) = self.ingest_totals();
-                let decode = if hardware {
-                    "GPU 디코딩"
+            .child(item(
+                Icon::Refresh,
+                format!("{}초마다 상태 갱신", REFRESH_EVERY.as_secs()),
+            ))
+            .child(item(
+                if w > h {
+                    Icon::Landscape
                 } else {
-                    "CPU 디코딩"
-                };
-                if n == 0 {
-                    "영상 수신 대기".to_string()
+                    Icon::Portrait
+                },
+                format!("출력 {w}×{h} · {}", self.preset().name),
+            ))
+            .child(item(
+                Icon::Video,
+                if !self.receive {
+                    "영상 수신 꺼짐".to_string()
                 } else {
-                    format!("영상 수신 {n}개 · {mbps:.1}Mbps · {decode}")
-                }
+                    match self.ingest_totals() {
+                        (0, _, _) => "영상 수신 대기".to_string(),
+                        (n, mbps, _) => format!("영상 수신 {n}개 · {mbps:.1}Mbps"),
+                    }
+                },
+            ))
+            .when(self.receive && self.ingest_totals().0 > 0, |d| {
+                d.child(item(
+                    Icon::Cpu,
+                    if self.ingest_totals().2 {
+                        "GPU 디코딩"
+                    } else {
+                        "CPU 디코딩"
+                    }
+                    .to_string(),
+                ))
             })
             .when_some(self.face_detector(), |d, name| {
-                d.child(format!("얼굴 감지 {name}"))
+                d.child(item(Icon::FaceScan, format!("얼굴 감지 {name}")))
             })
     }
 }

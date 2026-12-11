@@ -1,6 +1,7 @@
 //! Editor state: sources, their live status, presets and settings.
 
 use crate::{
+    assets::Icon,
     ingest::{Ingest, IngestState, Stats},
     state::{self, FaceSize, Saved},
     text_input::{InputEvent, TextInput},
@@ -91,11 +92,13 @@ impl Editor {
         let saved = state::load();
         let theme = Theme::resolve(saved.theme, window.appearance());
         let input = cx.new(|cx| {
-            TextInput::new(
+            let mut input = TextInput::new(
                 "방송국 URL 또는 아이디를 붙여넣고 Enter (예: ch.sooplive.co.kr/아이디)",
                 theme,
                 cx,
-            )
+            );
+            input.leading = Some(Icon::Search);
+            input
         });
 
         let subscriptions = vec![

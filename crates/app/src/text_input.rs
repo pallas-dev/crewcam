@@ -3,7 +3,10 @@
 //! Adapted from GPUI's `examples/input.rs`. Pressing Enter emits
 //! [`InputEvent::Submit`].
 
-use crate::theme::Theme;
+use crate::{
+    assets::{Icon, icon},
+    theme::Theme,
+};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
@@ -70,6 +73,8 @@ pub struct TextInput {
     is_selecting: bool,
     /// Set by the owner before each render.
     pub theme: Theme,
+    /// Icon shown before the text.
+    pub leading: Option<Icon>,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -87,6 +92,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             theme,
+            leading: None,
         }
     }
 
@@ -684,6 +690,14 @@ impl Render for TextInput {
             .bg(rgb(if focused { t.surface } else { t.fill }))
             .text_color(rgb(t.text))
             .text_size(crate::theme::size::body())
+            .gap_2()
+            .when_some(self.leading, |d, i| {
+                d.child(icon(
+                    i,
+                    px(18.0),
+                    if focused { t.accent } else { t.text_faint },
+                ))
+            })
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
