@@ -151,6 +151,62 @@ pub fn parse_live(body: &str) -> Result<LiveProbe, LookupError> {
     })
 }
 
+/// Server addresses and tickets the Grid agent needs to join a live broadcast.
+/// All of it comes from the same `player_live_api.php` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinInfo {
+    pub bj_id: String,
+    pub broadcast_no: u64,
+    pub parent_broadcast_no: u64,
+    /// Category code, e.g. `"00040019"`.
+    pub category: String,
+    /// Relay ("center") server the agent pulls the stream from.
+    pub center: (String, u16),
+    /// Gateway server that issues the viewing ticket.
+    pub gateway: (String, u16),
+    pub fan_ticket: String,
+    /// Login ticket; empty for guests.
+    pub ticket: String,
+    /// Source supports a separate 1440p→1080p ladder (`S1440P`).
+    pub supports_1440p: bool,
+    /// Broadcaster's configured bitrate in kbps (`BPS`). The agent needs it
+    /// (`SETBPS`) to start relaying; without it INIT_BROAD never completes.
+    pub bitrate_kbps: Option<u32>,
+}
+
+/// Parses the join fields from a `player_live_api.php` response. `None` when
+/// the broadcast is not live (or the fields are missing).
+pub fn parse_join(body: &str) -> Result<Option<JoinInfo>, LookupError> {
+    let json: Value = serde_json::from_str(body).map_err(|e| LookupError::Parse(e.to_string()))?;
+    let Some(ch) = json.get("CHANNEL") else {
+        return Err(LookupError::Parse("CHANNEL 필드가 없어요".into()));
+    };
+    if ch.get("RESULT").and_then(int) != Some(RESULT_LIVE) {
+        return Ok(None);
+    }
+    let s = |k: &str| ch.get(k).and_then(text);
+    let n = |k: &str| ch.get(k).and_then(int);
+    let port = |k: &str| n(k).and_then(|p| u16::try_from(p).ok());
+    let join = (|| {
+        Some(JoinInfo {
+            bj_id: s("BJID")?,
+            broadcast_no: u64::try_from(n("BNO")?).ok()?,
+            parent_broadcast_no: n("PBNO").and_then(|p| u64::try_from(p).ok()).unwrap_or(0),
+            category: s("CATE").unwrap_or_default(),
+            center: (s("CTIP")?, port("CTPT")?),
+            gateway: (s("GWIP")?, port("GWPT")?),
+            fan_ticket: s("FTK").unwrap_or_default(),
+            ticket: s("TK").unwrap_or_default(),
+            supports_1440p: n("S1440P").is_some_and(|v| v > 0),
+            bitrate_kbps: n("BPS")
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0),
+        })
+    })();
+    join.map(Some)
+        .ok_or_else(|| LookupError::Parse("접속 정보(CTIP/GWIP 등)가 없어요".into()))
+}
+
 /// Parses a station API response body into the station's nickname.
 pub fn parse_station(body: &str) -> Result<Option<String>, LookupError> {
     let json: Value = serde_json::from_str(body).map_err(|e| LookupError::Parse(e.to_string()))?;
@@ -224,6 +280,12 @@ impl SoopClient {
             .read_to_string()?)
     }
 
+    /// Fetches what the Grid agent needs to join `id`'s live broadcast.
+    /// `Ok(None)` when the station is not live.
+    pub fn join_info(&self, id: &str) -> Result<Option<JoinInfo>, LookupError> {
+        parse_join(&self.live_raw(id)?)
+    }
+
     /// Fetches a station's live status and nickname.
     pub fn lookup(&self, id: &str) -> Result<StationStatus, LookupError> {
         let probe = parse_live(&self.live_raw(id)?)?;
@@ -295,6 +357,23 @@ mod tests {
             Some("방송인.")
         );
         assert_eq!(parse_station(STATION_MISSING), Err(LookupError::NotFound));
+    }
+
+    #[test]
+    fn join_fields() {
+        let body = r#"{"CHANNEL":{"RESULT":1,"BNO":"299241905","PBNO":"0","BJID":"abc123",
+            "CATE":"00040019","CTIP":"118.222.182.142","CTPT":"19000","GWIP":"118.218.125.114",
+            "GWPT":"3456","FTK":"f00_abc123_299241905_html5_1","S1440P":-1,"BPS":"8000"}}"#;
+        let j = parse_join(body).unwrap().unwrap();
+        assert_eq!(j.bj_id, "abc123");
+        assert_eq!(j.broadcast_no, 299241905);
+        assert_eq!(j.center, ("118.222.182.142".into(), 19000));
+        assert_eq!(j.gateway, ("118.218.125.114".into(), 3456));
+        assert_eq!(j.ticket, "");
+        assert!(!j.supports_1440p);
+        assert_eq!(j.bitrate_kbps, Some(8000));
+        assert_eq!(parse_join(LIVE_OFF).unwrap(), None);
+        assert!(matches!(parse_join(LIVE_ON), Err(LookupError::Parse(_))));
     }
 
     #[test]

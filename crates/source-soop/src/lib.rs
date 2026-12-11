@@ -4,13 +4,15 @@
 //!   URL or a bare id) into a [`StationRef`].
 //! - [`SoopClient`] looks up live status and nicknames.
 //!
-//! Grid ingest lands here in Phase 0.
+//! - [`grid`] receives the stream through the SOOP Grid agent.
 
 mod api;
+pub mod grid;
+pub mod media;
 
 pub use api::{
-    Broadcast, LiveInfo, LiveProbe, LookupError, SoopClient, StationStatus, ViewPreset, parse_live,
-    parse_station as parse_station_response,
+    Broadcast, JoinInfo, LiveInfo, LiveProbe, LookupError, SoopClient, StationStatus, ViewPreset,
+    parse_join, parse_live, parse_station as parse_station_response,
 };
 use thiserror::Error;
 
