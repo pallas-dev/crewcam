@@ -877,6 +877,7 @@ fn session(
                                 out.submit_cpu(
                                     &ctx.id,
                                     &frame,
+                                    pts,
                                     follow.shown.then_some([crop.x, crop.y, crop.w, crop.h]),
                                 );
                             }

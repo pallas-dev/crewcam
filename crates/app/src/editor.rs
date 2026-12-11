@@ -10,10 +10,10 @@ use crate::{
 use crewcam_decode::PreviewFrame;
 use crewcam_face::Embedding;
 use crewcam_layout::{
-    Aspect, CANVAS, LayoutKind, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
+    Aspect, CANVAS, LayoutKind, NoFace, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
     order::{self, DropAction, SortMode, Source},
 };
-use crewcam_output::{Layout as OutputLayout, OutputState, Shape, Slot as OutputSlot};
+use crewcam_output::{Faceless, Layout as OutputLayout, OutputState, Shape, Slot as OutputSlot};
 use crewcam_source_soop::{Broadcast, LookupError, SoopClient, parse_station};
 use gpui::{
     Context, Entity, Focusable, RenderImage, SharedString, Subscription, Window, prelude::*,
@@ -94,8 +94,10 @@ pub struct Editor {
     pub theme_mode: ThemeMode,
     pub input: Entity<TextInput>,
     pub input_error: Option<SharedString>,
-    /// The add-a-source field is open in the source panel.
+    /// The add-a-source dialog is open.
     pub adding: bool,
+    /// Sources added since the dialog opened, listed in it.
+    pub added_now: Vec<String>,
     /// Source being renamed, and its name field.
     pub renaming: Option<String>,
     pub rename_input: Entity<TextInput>,
@@ -126,11 +128,7 @@ impl Editor {
         let saved = state::load();
         let theme = Theme::resolve(saved.theme, window.appearance());
         let input = cx.new(|cx| {
-            let mut input = TextInput::new(
-                "방송국 URL 또는 아이디를 붙여넣고 Enter (예: ch.sooplive.co.kr/아이디)",
-                theme,
-                cx,
-            );
+            let mut input = TextInput::new("ch.sooplive.co.kr/아이디 또는 아이디", theme, cx);
             input.leading = Some(Icon::Search);
             input
         });
@@ -178,6 +176,7 @@ impl Editor {
             selected: None,
             theme_mode: saved.theme,
             adding,
+            added_now: Vec::new(),
             input,
             input_error: None,
             renaming: None,
@@ -309,6 +308,10 @@ impl Editor {
                 SlotShape::Rect => Shape::Rect,
                 SlotShape::Circle => Shape::Circle,
             },
+            faceless: match self.layout.no_face {
+                NoFace::Hide => Faceless::Hide,
+                NoFace::Black => Faceless::Black,
+            },
         });
         output.set_enabled(self.spout);
     }
@@ -320,6 +323,11 @@ impl Editor {
 
     pub fn set_names(&mut self, on: bool, cx: &mut Context<Self>) {
         self.layout.names = on;
+        self.changed(cx);
+    }
+
+    pub fn set_no_face(&mut self, no_face: NoFace, cx: &mut Context<Self>) {
+        self.layout.no_face = no_face;
         self.changed(cx);
     }
 
@@ -540,7 +548,8 @@ impl Editor {
         self.input_error = None;
         self.input.update(cx, |input, cx| input.clear(cx));
 
-        if self.sources.iter().any(|s| s.id == station.id) {
+        if let Some(s) = self.sources.iter().find(|s| s.id == station.id) {
+            self.input_error = Some(format!("「{}」은 이미 추가돼 있어요", s.name).into());
             self.selected = Some(station.id);
             cx.notify();
             return;
@@ -558,13 +567,15 @@ impl Editor {
         self.status
             .insert(station.id.clone(), SourceStatus::Checking);
         self.selected = Some(station.id.clone());
+        self.added_now.push(station.id.clone());
         self.changed(cx);
         self.lookup(station.id, true, cx);
     }
 
-    /// Opens the add-a-source field in the source panel and focuses it.
+    /// Opens the add-a-source dialog with its field focused.
     pub fn open_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.adding = true;
+        self.added_now.clear();
         self.input_error = None;
         let focus = self.input.focus_handle(cx);
         window.focus(&focus, cx);

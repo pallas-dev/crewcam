@@ -2,8 +2,11 @@
 //! canvas on the GPU and publishes it as a Spout2 sender for OBS.
 //!
 //! - Ingest workers call [`Output::submit_gpu`] for each decoded frame; it
-//!   copies the frame into that source's texture (GPU → GPU) and records the
-//!   crop.
+//!   copies the frame (GPU → GPU) into a short queue for that source along
+//!   with its crop.
+//! - Frames reach the network unevenly, so each one is held until its pts
+//!   plus [`JITTER_DELAY`] and then shown: motion stays even at the cost of
+//!   that much latency.
 //! - A render thread draws all slots at up to 60 fps, only when something
 //!   changed, and hands the canvas to the [`spout::SpoutSender`].
 
@@ -14,16 +17,29 @@ pub mod spout;
 use compositor::{Compositor, Draw, SourceTexture};
 use crewcam_decode::{GpuDevice, GpuFrame, Nv12};
 use spout::SpoutSender;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 /// Default Spout sender name.
 pub const SENDER_NAME: &str = "crewcam-main";
 /// Highest output frame rate.
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+/// How long a frame is held after its pts says it is due. Measured arrival
+/// jitter is about 100–150 ms at p95, so this shows almost every frame on
+/// time; see `grid_probe --timing`.
+pub const JITTER_DELAY: Duration = Duration::from_millis(200);
+/// Most frames a source may hold back: the delay at 60 fps, plus headroom.
+const QUEUE_LEN: usize = 16;
+/// Lateness this far beyond the usual means the stream stalled or restarted:
+/// the clock starts over instead of rushing through stale frames.
+const RESYNC_SECS: f64 = 1.5;
+/// How fast the clock may drift later on its own (seconds per second), so a
+/// source clock that runs a little slow does not grow the delay forever.
+const CLOCK_RELAX: f64 = 0.002;
 
 /// One slot of the canvas.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +63,16 @@ pub enum Shape {
     Circle,
 }
 
+/// What a slot shows while its source has no face in view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Faceless {
+    /// Leave the slot out (transparent).
+    #[default]
+    Hide,
+    /// Fill it with black, name tag included.
+    Black,
+}
+
 /// The canvas: everything outside the slots is transparent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
@@ -54,6 +80,7 @@ pub struct Layout {
     pub height: u32,
     pub slots: Vec<Slot>,
     pub shape: Shape,
+    pub faceless: Faceless,
 }
 
 impl Default for Layout {
@@ -63,6 +90,7 @@ impl Default for Layout {
             height: 1080,
             slots: Vec::new(),
             shape: Shape::Rect,
+            faceless: Faceless::Hide,
         }
     }
 }
@@ -81,18 +109,124 @@ pub enum OutputState {
     Failed(String),
 }
 
-/// A source's latest frame and crop.
-struct Feed {
+/// Maps a source's pts to local time. The frame that arrived earliest
+/// relative to its pts sets the offset; the rest wait until they line up with
+/// it, plus [`JITTER_DELAY`].
+#[derive(Default)]
+struct PtsClock {
+    /// Local seconds minus pts seconds for the earliest frame.
+    offset: Option<f64>,
+    last: f64,
+}
+
+impl PtsClock {
+    /// Records a frame arriving at `now`; false when the clock started over
+    /// (frames queued before are on the old timeline).
+    fn arrive(&mut self, pts: u64, now: f64) -> bool {
+        let lag = now - pts as f64 / 1e7;
+        let kept = match self.offset {
+            Some(o) if lag - o < RESYNC_SECS => {
+                let relaxed = o + (now - self.last).max(0.0) * CLOCK_RELAX;
+                self.offset = Some(relaxed.min(lag));
+                true
+            }
+            _ => {
+                self.offset = Some(lag);
+                false
+            }
+        };
+        self.last = now;
+        kept
+    }
+
+    /// Local time at which the frame with `pts` is shown.
+    fn due(&self, pts: u64) -> f64 {
+        pts as f64 / 1e7 + self.offset.unwrap_or(0.0) + JITTER_DELAY.as_secs_f64()
+    }
+}
+
+/// A frame waiting for its time, or on screen.
+struct Queued {
+    pts: u64,
+    /// The frame, unless the slot is hidden (then it is not copied at all).
     texture: Option<SourceTexture>,
-    /// Normalized x, y, w, h.
-    crop: [f32; 4],
-    /// Not drawn (no face to show).
-    hidden: bool,
+    /// Normalized x, y, w, h; `None` when there is no face to show.
+    crop: Option<[f32; 4]>,
+}
+
+/// One source: frames waiting to be shown, the one on screen, and spare
+/// textures to copy the next ones into.
+#[derive(Default)]
+struct Feed {
+    clock: PtsClock,
+    queue: VecDeque<Queued>,
+    shown: Option<Queued>,
+    spare: Vec<SourceTexture>,
+}
+
+impl Feed {
+    fn recycle(&mut self, q: Queued) {
+        if let Some(t) = q.texture {
+            self.spare.push(t);
+        }
+    }
+
+    /// A texture of `w`×`h` to copy the next frame into: a spare one, the
+    /// oldest waiting frame's when the queue is full, or a new one.
+    fn texture(&mut self, device: &ID3D11Device, w: u32, h: u32) -> Option<SourceTexture> {
+        let (w, h) = (w.max(2) & !1, h.max(2) & !1);
+        while let Some(t) = self.spare.pop() {
+            if (t.width, t.height) == (w, h) {
+                return Some(t);
+            }
+        }
+        if self.queue.len() >= QUEUE_LEN
+            && let Some(old) = self.queue.pop_front()
+            && let Some(t) = old.texture.filter(|t| (t.width, t.height) == (w, h))
+        {
+            return Some(t);
+        }
+        SourceTexture::new(device, w, h).ok()
+    }
+
+    /// Queues a frame arriving at `now`.
+    fn push(&mut self, now: f64, q: Queued) {
+        if !self.clock.arrive(q.pts, now) {
+            while let Some(old) = self.queue.pop_front() {
+                self.recycle(old);
+            }
+        }
+        while self.queue.len() >= QUEUE_LEN {
+            if let Some(old) = self.queue.pop_front() {
+                self.recycle(old);
+            }
+        }
+        self.queue.push_back(q);
+    }
+
+    /// Puts the newest frame that is due on screen; true if that changed it.
+    fn advance(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        while self
+            .queue
+            .front()
+            .is_some_and(|q| self.clock.due(q.pts) <= now)
+        {
+            let next = self.queue.pop_front().expect("front");
+            if let Some(old) = self.shown.replace(next) {
+                self.recycle(old);
+            }
+            changed = true;
+        }
+        changed
+    }
 }
 
 struct Inner {
     gpu: Arc<GpuDevice>,
     name: String,
+    /// Zero point of the queues' local time.
+    epoch: Instant,
     layout: Mutex<Layout>,
     feeds: Mutex<HashMap<String, Arc<Mutex<Feed>>>>,
     /// Something changed since the last frame sent.
@@ -119,6 +253,7 @@ impl Output {
         let inner = Arc::new(Inner {
             gpu,
             name: name.to_string(),
+            epoch: Instant::now(),
             layout: Mutex::new(Layout::default()),
             feeds: Mutex::default(),
             dirty: AtomicBool::new(true),
@@ -190,39 +325,19 @@ impl Output {
 
     fn feed(&self, source: &str) -> Option<Arc<Mutex<Feed>>> {
         let mut feeds = self.inner.feeds.lock().ok()?;
-        Some(
-            feeds
-                .entry(source.to_string())
-                .or_insert_with(|| {
-                    Arc::new(Mutex::new(Feed {
-                        texture: None,
-                        crop: [0.0, 0.0, 1.0, 1.0],
-                        hidden: false,
-                    }))
-                })
-                .clone(),
-        )
+        Some(feeds.entry(source.to_string()).or_default().clone())
     }
 
-    fn texture_for(&self, feed: &mut Feed, width: u32, height: u32) -> Option<SourceTexture> {
-        let (w, h) = (width & !1, height & !1);
-        if feed
-            .texture
-            .as_ref()
-            .is_none_or(|t| (t.width, t.height) != (w, h))
-        {
-            feed.texture = SourceTexture::new(self.inner.gpu.device(), w, h).ok();
-        }
-        feed.texture.clone()
-    }
-
-    /// Runs `write` with `source`'s feed and crop when its frame is to be
-    /// shown; a `None` crop hides the slot instead.
-    fn with_feed(
+    /// Queues `source`'s frame with `pts` (100 ns units). With a crop,
+    /// `copy` fills a texture of `width`×`height` with the frame; `None`
+    /// hides the slot from that frame on.
+    fn queue(
         &self,
         source: &str,
+        pts: u64,
+        (width, height): (u32, u32),
         crop: Option<[f32; 4]>,
-        write: impl FnOnce(&mut Feed, [f32; 4]),
+        copy: impl FnOnce(&SourceTexture),
     ) {
         if !self.wants(source) {
             return;
@@ -231,36 +346,34 @@ impl Output {
             return;
         };
         let Ok(mut feed) = feed.lock() else { return };
-        let hidden = crop.is_none();
-        if feed.hidden != hidden {
-            feed.hidden = hidden;
-            self.inner.dirty.store(true, Ordering::Relaxed);
-        }
-        if let Some(crop) = crop {
-            write(&mut feed, crop);
-        }
+        let texture = match crop {
+            Some(_) => {
+                let Some(t) = feed.texture(self.inner.gpu.device(), width, height) else {
+                    return;
+                };
+                copy(&t);
+                Some(t)
+            }
+            None => None,
+        };
+        let now = self.inner.epoch.elapsed().as_secs_f64();
+        feed.push(now, Queued { pts, texture, crop });
     }
 
     /// Takes a GPU-decoded frame of `source` and its crop (normalized x, y,
     /// w, h); `None` hides the slot.
     pub fn submit_gpu(&self, source: &str, frame: &GpuFrame<'_>, crop: Option<[f32; 4]>) {
-        self.with_feed(source, crop, |feed, crop| {
-            if let Some(tex) = self.texture_for(feed, frame.width, frame.height) {
-                tex.copy_from(self.inner.gpu.context(), frame);
-                feed.crop = crop;
-                self.inner.dirty.store(true, Ordering::Relaxed);
-            }
+        let ctx = self.inner.gpu.context();
+        self.queue(source, frame.pts, (frame.width, frame.height), crop, |t| {
+            t.copy_from(ctx, frame)
         });
     }
 
-    /// Takes a CPU frame of `source` (software decoding) and its crop.
-    pub fn submit_cpu(&self, source: &str, frame: &Nv12<'_>, crop: Option<[f32; 4]>) {
-        self.with_feed(source, crop, |feed, crop| {
-            if let Some(tex) = self.texture_for(feed, frame.width, frame.height) {
-                tex.upload(self.inner.gpu.context(), frame);
-                feed.crop = crop;
-                self.inner.dirty.store(true, Ordering::Relaxed);
-            }
+    /// Takes a CPU frame of `source` (software decoding) with its `pts`.
+    pub fn submit_cpu(&self, source: &str, frame: &Nv12<'_>, pts: u64, crop: Option<[f32; 4]>) {
+        let ctx = self.inner.gpu.context();
+        self.queue(source, pts, (frame.width, frame.height), crop, |t| {
+            t.upload(ctx, frame)
         });
     }
 }
@@ -329,27 +442,37 @@ fn render_loop(inner: Arc<Inner>) {
             continue;
         }
 
+        // Frames whose time has come.
+        let now = inner.epoch.elapsed().as_secs_f64();
+        let feeds = inner.feeds.lock().map(|f| f.clone()).unwrap_or_default();
+        for feed in feeds.values() {
+            if feed.lock().is_ok_and(|mut f| f.advance(now)) {
+                inner.dirty.store(true, Ordering::Relaxed);
+            }
+        }
+
         if inner.dirty.swap(false, Ordering::Relaxed) {
-            let draws: Vec<Draw> = {
-                let feeds = inner.feeds.lock().map(|f| f.clone()).unwrap_or_default();
-                layout
-                    .slots
-                    .iter()
-                    .filter_map(|slot| {
-                        let feed = feeds.get(&slot.source)?.lock().ok()?;
-                        if feed.hidden {
-                            return None;
-                        }
-                        Some(Draw {
-                            dst: [slot.x, slot.y, slot.w, slot.h],
-                            crop: feed.crop,
-                            circle: layout.shape == Shape::Circle,
-                            label: slot.label.clone(),
-                            source: feed.texture.clone()?,
-                        })
+            let circle = layout.shape == Shape::Circle;
+            let draws: Vec<Draw> = layout
+                .slots
+                .iter()
+                .filter_map(|slot| {
+                    let feed = feeds.get(&slot.source)?.lock().ok()?;
+                    let shown = feed.shown.as_ref()?;
+                    let (crop, source) = match (shown.crop, &shown.texture) {
+                        (Some(crop), Some(t)) => (crop, Some(t.clone())),
+                        _ if layout.faceless == Faceless::Black => ([0.0, 0.0, 1.0, 1.0], None),
+                        _ => return None,
+                    };
+                    Some(Draw {
+                        dst: [slot.x, slot.y, slot.w, slot.h],
+                        crop,
+                        circle,
+                        label: slot.label.clone(),
+                        source,
                     })
-                    .collect()
-            };
+                })
+                .collect();
             let (Some(c), Some(s)) = (compositor.as_mut(), sender.as_mut()) else {
                 continue;
             };
@@ -384,5 +507,77 @@ fn render_loop(inner: Arc<Inner>) {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DELAY: f64 = 0.2;
+    /// pts of frame `i` at 60 fps, in 100 ns units.
+    fn pts(i: u64) -> u64 {
+        i * 166_667
+    }
+    fn frame(i: u64) -> Queued {
+        Queued {
+            pts: pts(i),
+            texture: None,
+            crop: Some([0.0, 0.0, 1.0, 1.0]),
+        }
+    }
+    fn shown(f: &Feed) -> Option<u64> {
+        f.shown.as_ref().map(|q| q.pts / 166_667)
+    }
+
+    #[test]
+    fn late_frames_still_play_on_their_pts() {
+        let mut f = Feed::default();
+        // Frame 0 arrives on time, 1 and 2 arrive together 120 ms late.
+        f.push(10.0, frame(0));
+        f.push(10.0 + 1.0 / 60.0 + 0.12, frame(1));
+        f.push(10.0 + 1.0 / 60.0 + 0.12, frame(2));
+        assert!(!f.advance(10.0 + DELAY - 0.001));
+        // (+1 ms here and below: the clock may drift later by a hair.)
+        assert!(f.advance(10.0 + DELAY + 0.001));
+        assert_eq!(shown(&f), Some(0));
+        f.advance(10.0 + DELAY + 1.0 / 60.0 + 0.001);
+        assert_eq!(shown(&f), Some(1));
+        f.advance(10.0 + DELAY + 2.0 / 60.0 + 0.001);
+        assert_eq!(shown(&f), Some(2));
+    }
+
+    #[test]
+    fn a_burst_on_join_plays_from_its_newest_frame() {
+        let mut f = Feed::default();
+        // Three seconds of buffered video arrive at once.
+        for i in 0..180 {
+            f.push(5.0, frame(i));
+        }
+        assert!(f.queue.len() <= QUEUE_LEN);
+        f.advance(5.0 + DELAY);
+        assert_eq!(shown(&f), Some(179));
+    }
+
+    #[test]
+    fn the_clock_starts_over_after_a_stall() {
+        let mut f = Feed::default();
+        f.push(1.0, frame(0));
+        // Frame 1 shows up three seconds late: start again from it rather
+        // than rushing every frame after it out at once.
+        f.push(4.0, frame(1));
+        assert!(!f.advance(4.0 + DELAY - 0.001));
+        f.advance(4.0 + DELAY);
+        assert_eq!(shown(&f), Some(1));
+    }
+
+    #[test]
+    fn pts_going_backwards_drops_the_old_timeline() {
+        let mut f = Feed::default();
+        f.push(1.0, frame(600));
+        f.push(1.01, frame(0));
+        assert_eq!(f.queue.len(), 1);
+        f.advance(1.01 + DELAY);
+        assert_eq!(shown(&f), Some(0));
     }
 }

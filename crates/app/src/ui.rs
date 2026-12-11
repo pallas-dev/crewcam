@@ -13,7 +13,7 @@ use crate::{
 };
 use crewcam_face::SAME_PERSON;
 use crewcam_layout::{
-    Aspect, CANVAS, LayoutKind, SlotShape, compute,
+    Aspect, CANVAS, LayoutKind, NoFace, SlotShape, compute,
     order::{self, DropAction, SortMode},
 };
 use crewcam_output::OutputState;
@@ -576,6 +576,7 @@ impl Render for Editor {
                     cx,
                 ))
             })
+            .when(self.adding, |d| d.child(self.add_overlay(&t, cx)))
             .when(self.renaming.is_some(), |d| {
                 d.child(self.rename_overlay(&t, cx))
             })
@@ -793,7 +794,6 @@ impl Editor {
         });
 
         let empty = self.sources.is_empty();
-        let input = self.input.clone();
 
         card(t)
             .id("source-panel")
@@ -825,47 +825,6 @@ impl Editor {
                         )),
                     ),
             )
-            .when(self.adding, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(caption(t, "방송국 URL 또는 아이디"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(div().flex_1().min_w_0().child(self.input.clone()))
-                                .child(primary_button(t, "add", Icon::Plus, "추가").on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        let text = input.read(cx).text();
-                                        this.add_from_input(text, cx);
-                                    }),
-                                ))
-                                .child(icon_button(t, "close-add", Icon::Close, "닫기 (Esc)").on_click(
-                                    cx.listener(|this, _, _, cx| this.close_add(cx)),
-                                )),
-                        )
-                        .map(|d| match self.input_error.clone() {
-                            Some(err) => d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(icon(Icon::Alert, px(16.0), t.error))
-                                    .text_size(size::caption())
-                                    .text_color(rgb(t.error))
-                                    .child(err),
-                            ),
-                            None => d.child(hint(
-                                t,
-                                "예: ch.sooplive.co.kr/아이디 또는 아이디만. Enter로 추가, 여러 개를 이어서 넣을 수 있어요.",
-                            )),
-                        }),
-                )
-            })
             .child(
                 div()
                     .flex()
@@ -925,7 +884,10 @@ impl Editor {
         let rects = compute(layout, air.len());
 
         let slots = air.iter().zip(rects).enumerate().map(|(i, (s, r))| {
+            // No face in view: the output leaves the slot out or blacks it out.
             let faceless = self.faceless(&s.id);
+            let blacked = faceless && layout.no_face == NoFace::Black;
+            let left_out = faceless && !blacked;
             let selected = self.selected.as_deref() == Some(s.id.as_str());
             let drag = SlotDrag {
                 id: s.id.clone(),
@@ -958,7 +920,8 @@ impl Editor {
                 .on_drop(cx.listener(move |this, d: &SlotDrag, _, cx| {
                     this.drop_source(&d.id, &drop_id, DropAction::Swap, cx)
                 }))
-                .when(faceless, |d| {
+                .when(blacked, |d| d.bg(rgb(0x000000)))
+                .when(left_out, |d| {
                     d.bg(transparent_black())
                         .border_dashed()
                         .border_color(rgb(t.text_faint))
@@ -973,7 +936,7 @@ impl Editor {
                             .when(circle, |i| i.rounded_full())
                             .object_fit(ObjectFit::Cover),
                     ),
-                    // Left out of the output until a face shows up.
+                    // Left out of the output, or black, until a face shows up.
                     None if faceless => d.child(
                         div()
                             .absolute()
@@ -984,7 +947,11 @@ impl Editor {
                             .text_center()
                             .text_size(size::tiny())
                             .text_color(rgb(t.text_muted))
-                            .child("얼굴 없음\n송출 안 함"),
+                            .child(if blacked {
+                                "얼굴 없음\n검은 화면"
+                            } else {
+                                "얼굴 없음\n송출 안 함"
+                            }),
                     ),
                     // Head-and-shoulders placeholder until video frames arrive.
                     None => d.child(
@@ -1032,7 +999,7 @@ impl Editor {
                         .child((i + 1).to_string()),
                 )
                 // The name as the output draws it: bottom-left, or centred low in a circle.
-                .when(layout.names && !faceless, |d| {
+                .when(layout.names && !left_out, |d| {
                     let inset = (r.h * 0.05).max(8.0) * scale;
                     let text = (r.h * 0.085).clamp(16.0, 40.0) * scale;
                     d.child(
@@ -1310,13 +1277,44 @@ impl Editor {
                                     },
                                 ))),
                         )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(caption(t, "얼굴이 없을 때"))
+                                .child(segmented(t).children(
+                                    [(NoFace::Hide, "숨기기"), (NoFace::Black, "검은 화면")]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (mode, label))| {
+                                            segment(
+                                                t,
+                                                ("no-face", i),
+                                                None,
+                                                label,
+                                                layout.no_face == mode,
+                                            )
+                                            .flex_1()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_no_face(mode, cx)
+                                            }))
+                                        }),
+                                )),
+                        )
                     })
                     .child(hint(
                         t,
-                        if self.face_follow {
-                            "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 없으면 전체 화면을 보여줘요."
-                        } else {
-                            "방송 화면 전체를 슬롯 비율에 맞춰 가운데를 잘라 보여줘요."
+                        match (self.face_follow, layout.no_face) {
+                            (true, NoFace::Hide) => {
+                                "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 몇 초 동안 안 보이면 그 슬롯은 출력에서 빠지고 자리는 비워 둬요."
+                            }
+                            (true, NoFace::Black) => {
+                                "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 몇 초 동안 안 보이면 그 슬롯을 검은 화면으로 내보내요."
+                            }
+                            (false, _) => {
+                                "방송 화면 전체를 슬롯 비율에 맞춰 가운데를 잘라 보여줘요."
+                            }
                         },
                     )),
             )
@@ -1719,6 +1717,116 @@ impl Editor {
             .child(close)
     }
 
+    /// Adds broadcasters: one URL or id per Enter, as many as wanted. Those
+    /// added while it is open are listed as their SOOP lookups come back.
+    fn add_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let input = self.input.clone();
+        let added: Vec<_> = self
+            .added_now
+            .iter()
+            .filter_map(|id| self.sources.iter().find(|s| &s.id == id))
+            .collect();
+        Self::dialog(
+            t,
+            460.0,
+            div()
+                .child(Self::dialog_title(
+                    t,
+                    Icon::Plus,
+                    "방송인 추가",
+                    icon_button(t, "add-close", Icon::Close, "닫기 (Esc)")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_add(cx))),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(caption(t, "방송국 URL 또는 아이디"))
+                        .child(self.input.clone())
+                        .map(|d| match self.input_error.clone() {
+                            Some(err) => d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icon(Icon::Alert, px(16.0), t.error))
+                                    .text_size(size::caption())
+                                    .text_color(rgb(t.error))
+                                    .child(err),
+                            ),
+                            None => d.child(hint(
+                                t,
+                                "예: ch.sooplive.co.kr/아이디 또는 아이디만. Enter로 추가하고 이어서 더 넣을 수 있어요.",
+                            )),
+                        }),
+                )
+                .when(!added.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(caption(t, "추가한 방송인"))
+                            .children(added.into_iter().map(|s| {
+                                let status = self.status_of(&s.id);
+                                let (_, label) = describe(status);
+                                let (bg, fg) = match status {
+                                    SourceStatus::Live { .. } | SourceStatus::LoginRequired => {
+                                        (t.live_bg, t.live_fg)
+                                    }
+                                    SourceStatus::Error(_) => (t.error_bg, t.error),
+                                    _ => (t.fill, t.text_muted),
+                                };
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgb(t.fill))
+                                    .child(icon(Icon::Check, px(16.0), t.accent))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(s.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(rgb(bg))
+                                            .text_color(rgb(fg))
+                                            .text_size(size::tiny())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(label),
+                                    )
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            plain_button(t, "add-done", "닫기")
+                                .on_click(cx.listener(|this, _, _, cx| this.close_add(cx))),
+                        )
+                        .child(primary_button(t, "add", Icon::Plus, "추가").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let text = input.read(cx).text();
+                                this.add_from_input(text, cx);
+                            }),
+                        )),
+                ),
+        )
+    }
+
     /// Asks for a new display name for one source.
     fn rename_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let id = self.renaming.clone().unwrap_or_default();
@@ -1789,8 +1897,8 @@ impl Editor {
                     .into(),
             ),
             (
-                "여러 명이 나오는 방송",
-                "소스 줄의 얼굴 버튼으로 우선 얼굴을 정해 두면 그 사람을 먼저 보여줘요. 얼굴이 안 보이는 슬롯은 출력에서 잠시 빠져요."
+                "얼굴 설정",
+                "여러 명이 나오는 방송은 소스 줄의 얼굴 버튼으로 우선 얼굴을 정해요. 얼굴이 안 보이는 슬롯을 숨길지 검은 화면으로 둘지는 오른쪽 「얼굴 맞춤」에서 골라요."
                     .into(),
             ),
         ];

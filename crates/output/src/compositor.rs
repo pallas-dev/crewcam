@@ -33,7 +33,7 @@ const SHADER: &str = r#"
 cbuffer Slot : register(b0) {
     float4 dst; // x0, y0, x1, y1 in clip space
     float4 src; // u0, v0, u1, v1
-    float4 params; // x: 1 for a circle, yz: slot size in pixels
+    float4 params; // x: 1 for a circle, yz: slot size in pixels, w: 1 for solid black
 };
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float2 local : TEXCOORD1; };
 VOut vs(uint id : SV_VertexID) {
@@ -65,7 +65,7 @@ float4 ps(VOut i) : SV_Target {
         clip(a - 0.001);
     }
     // Straight (not premultiplied) alpha, as OBS blends by default.
-    return float4(c * 0.25, a);
+    return float4(params.w > 0.5 ? float3(0, 0, 0) : c * 0.25, a);
 }
 float4 ps_label(VOut i) : SV_Target {
     float4 c = texLabel.Sample(samp, i.uv);
@@ -234,7 +234,8 @@ pub struct Draw {
     pub circle: bool,
     /// Name shown on the slot.
     pub label: Option<String>,
-    pub source: SourceTexture,
+    /// The frame to crop; `None` fills the slot with black.
+    pub source: Option<SourceTexture>,
 }
 
 #[repr(C)]
@@ -440,15 +441,21 @@ impl Compositor {
                 let c = SlotConstants {
                     dst: clip(x, y, w, h),
                     src: [cx, cy, cx + cw, cy + ch],
-                    params: [if d.circle { 1.0 } else { 0.0 }, w, h, 0.0],
+                    params: [
+                        if d.circle { 1.0 } else { 0.0 },
+                        w,
+                        h,
+                        if d.source.is_some() { 0.0 } else { 1.0 },
+                    ],
                 };
                 if !self.set_constants(c) {
                     continue;
                 }
-                ctx.PSSetShaderResources(
-                    0,
-                    Some(&[Some(d.source.y.clone()), Some(d.source.uv.clone())]),
-                );
+                let planes = match &d.source {
+                    Some(s) => [Some(s.y.clone()), Some(s.uv.clone())],
+                    None => [None, None],
+                };
+                ctx.PSSetShaderResources(0, Some(&planes));
                 ctx.Draw(4, 0);
             }
             ctx.PSSetShaderResources(0, Some(&[None, None]));

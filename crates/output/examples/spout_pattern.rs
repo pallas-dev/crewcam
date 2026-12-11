@@ -1,16 +1,17 @@
 //! Sends a test pattern through the real compositor + Spout sender.
 //!
 //! ```text
-//! cargo run -p crewcam-output --example spout_pattern -- [seconds] [rect|circle]
+//! cargo run -p crewcam-output --example spout_pattern -- [seconds] [rect|circle] [black]|circle]
 //! ```
 //!
 //! `SPOUT_NAME` overrides the sender name, so it can run next to the app.
 //!
 //! Two slots show a 4-colour NV12 frame (red, green, blue, white quadrants);
-//! the second slot crops only its top-left (red) quarter.
+//! the second slot crops only its top-left (red) quarter. With `black`, the
+//! second slot has no face: it is filled black (the app's 「검은 화면」).
 
 use crewcam_decode::{GpuDevice, Nv12};
-use crewcam_output::{Layout, Output, OutputState, SENDER_NAME, Shape, Slot};
+use crewcam_output::{Faceless, Layout, Output, OutputState, SENDER_NAME, Shape, Slot};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -90,13 +91,19 @@ fn main() {
         } else {
             Shape::Rect
         },
+        faceless: Faceless::Black,
     });
     output.set_enabled(true);
+    let black = std::env::args().nth(3).as_deref() == Some("black");
+    let start = Instant::now();
     let end = Instant::now() + Duration::from_secs(secs);
     let mut last_print = Instant::now();
     while Instant::now() < end {
-        output.submit_cpu("a", &frame, Some([0.0, 0.0, 1.0, 1.0]));
-        output.submit_cpu("b", &frame, Some([0.0, 0.0, 0.5, 0.5]));
+        // pts in 100 ns units, as the decoder gives them.
+        let pts = start.elapsed().as_nanos() as u64 / 100;
+        output.submit_cpu("a", &frame, pts, Some([0.0, 0.0, 1.0, 1.0]));
+        let b_crop = (!black).then_some([0.0, 0.0, 0.5, 0.5]);
+        output.submit_cpu("b", &frame, pts, b_crop);
         std::thread::sleep(Duration::from_millis(16));
         if last_print.elapsed() > Duration::from_secs(2) {
             last_print = Instant::now();

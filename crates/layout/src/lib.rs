@@ -58,6 +58,17 @@ pub enum SlotShape {
     Circle,
 }
 
+/// What a slot shows while face follow finds no face in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoFace {
+    /// Left out of the output; its place stays empty.
+    #[default]
+    Hide,
+    /// Filled with black, name tag included.
+    Black,
+}
+
 /// The arrangement and look of the slots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +85,7 @@ pub struct SlotLayout {
     pub shape: SlotShape,
     /// Show each broadcaster's name on their slot.
     pub names: bool,
+    pub no_face: NoFace,
 }
 
 impl Default for SlotLayout {
@@ -86,6 +98,7 @@ impl Default for SlotLayout {
             aspect: Aspect::SQUARE,
             shape: SlotShape::Rect,
             names: true,
+            no_face: NoFace::Hide,
         }
     }
 }
