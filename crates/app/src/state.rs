@@ -18,6 +18,8 @@ pub struct Saved {
     pub active_preset: String,
     pub theme: ThemeMode,
     pub next_seq: u64,
+    /// Receive video for live sources through the SOOP Grid agent.
+    pub receive: bool,
 }
 
 impl Default for Saved {
@@ -31,6 +33,7 @@ impl Default for Saved {
             presets,
             theme: ThemeMode::System,
             next_seq: 0,
+            receive: true,
         }
     }
 }

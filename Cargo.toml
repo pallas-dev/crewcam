@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/layout", "crates/source-soop", "crates/app"]
+members = ["crates/layout", "crates/source-soop", "crates/decode", "crates/app"]
 default-members = ["crates/app"]
 
 [workspace.package]
@@ -12,6 +12,7 @@ repository = "https://github.com/pallas-dev/crewcam"
 [workspace.dependencies]
 crewcam-layout = { path = "crates/layout" }
 crewcam-source-soop = { path = "crates/source-soop" }
+crewcam-decode = { path = "crates/decode" }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -20,3 +21,7 @@ thiserror = "2.0.21"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Pixel loops (NV12 → BGRA) are far too slow unoptimized.
+[profile.dev.package.crewcam-decode]
+opt-level = 3

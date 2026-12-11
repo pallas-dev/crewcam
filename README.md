@@ -11,13 +11,15 @@ Phase 0 진행 중. 지금 동작하는 것:
 - 레이아웃 엔진 (`crates/layout`): 하단/상단 바, 좌/우 열, 그리드 배치, 슬롯 비율, 자동 줄바꿈·축소, 정렬(수동/A→Z/Z→A/추가순/LIVE 우선), 드래그 이동·교환
 - SOOP 연동 (`crates/source-soop`): URL/아이디 파싱, 방송 상태·닉네임·해상도·화질 목록 조회
 - **그리드 수신** (`grid`, `media`): SOOP 그리드 에이전트로 1080p60 H.264 원본 수신. 1440p 방송은 1080p 화질을 자동으로 고르고, 여러 채널 동시 수신 지원 (5채널 확인)
+- **GPU 디코딩** (`crates/decode`): Media Foundation H.264 + D3D11(DXVA) 하드웨어 디코딩, 미리보기용 축소 BGRA 변환. GPU가 안 되면 소프트웨어로 대체
 - GPUI 에디터 (`crates/app`):
   - URL 입력(한글 IME 지원) → 실제 SOOP 조회 → 소스 추가, 30초마다 LIVE 상태 갱신
   - 미리보기, 프리셋 전환, 드래그로 순서 변경
+  - **실제 영상 미리보기**: LIVE 소스를 자동으로 받아 슬롯에 표시(약 15fps). 헤더의 「영상 수신」으로 켜고 끔. 끊기면 자동 재연결
   - 라이트 / 다크 / 시스템 테마
   - 소스·프리셋·테마를 `%APPDATA%\crewcam\state.json`에 저장 (`CREWCAM_STATE`로 경로 변경 가능)
 
-아직 없는 것: 에디터와 수신 연결, 디코딩, 얼굴 감지, 출력(Spout2/웹소스). 계획은 [docs/PLAN.md](docs/PLAN.md).
+아직 없는 것: 얼굴 감지, 출력(Spout2/웹소스). 계획은 [docs/PLAN.md](docs/PLAN.md).
 
 ```powershell
 # SOOP 조회만 따로 시험하기
@@ -25,6 +27,9 @@ cargo run -p crewcam-source-soop --example lookup -- https://ch.sooplive.co.kr/<
 
 # 그리드 수신 시험 (SOOP Live/그리드가 설치돼 있어야 함). 여러 채널 동시, H.264 저장
 cargo run -p crewcam-source-soop --example grid_probe -- --secs 10 --out .\grid <아이디1> <아이디2>
+
+# 수신 + GPU 디코딩 시험. 6초 받고 마지막 프레임을 PNG로 저장
+cargo run -p crewcam-decode --example grid_decode -- <아이디> 6 .\frame.png
 ```
 
 ## 개발 환경 (Windows)
@@ -43,5 +48,6 @@ cargo test --workspace
 crates/
   layout/       슬롯 배치 계산, 소스 정렬 (UI·플랫폼 무관, 단위 테스트)
   source-soop/  SOOP URL 파싱, 라이브 조회, 그리드 에이전트 수신, 프레임/H.264 파싱
-  app/          GPUI 에디터
+  decode/       H.264 하드웨어 디코딩 (Media Foundation + D3D11), NV12 → BGRA 축소
+  app/          GPUI 에디터, 소스별 수신 스레드(ingest)
 ```

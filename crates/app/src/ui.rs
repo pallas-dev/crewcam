@@ -2,7 +2,8 @@
 //! presets and the layout inspector. Every color comes from [`Theme`].
 
 use crate::{
-    editor::{Editor, REFRESH_EVERY, SourceStatus},
+    editor::{Editor, IngestView, REFRESH_EVERY, SourceStatus},
+    ingest::IngestState,
     theme::{FONT, Theme, ThemeMode},
 };
 use crewcam_layout::{
@@ -10,8 +11,8 @@ use crewcam_layout::{
     order::{self, DropAction, OfflinePolicy, SortMode},
 };
 use gpui::{
-    Context, Div, ElementId, Entity, FontWeight, Pixels, Point, SharedString, Stateful, Window,
-    div, prelude::*, px, rgb, rgba,
+    Context, Div, ElementId, Entity, FontWeight, ObjectFit, Pixels, Point, SharedString, Stateful,
+    Window, div, img, prelude::*, px, rgb, rgba,
 };
 
 /// Payload while dragging a row in the source list (reorders).
@@ -133,6 +134,26 @@ fn describe(status: &SourceStatus) -> (String, &'static str) {
     }
 }
 
+/// Short video-ingest line for a source row, e.g. "수신 60fps · P2P".
+fn describe_ingest(view: &IngestView) -> String {
+    match &view.state {
+        IngestState::Connecting => "영상 연결 중…".into(),
+        IngestState::Receiving => {
+            let route = match view.stats.p2p {
+                Some(true) => " · P2P",
+                Some(false) => " · CDN",
+                None => "",
+            };
+            format!(
+                "수신 {:.0}fps · {:.1}Mbps{route}",
+                view.stats.fps, view.stats.mbps
+            )
+        }
+        IngestState::Retrying(e) => format!("영상 재연결 대기 ({e})"),
+        IngestState::Ended => "영상 없음 · 다시 확인 예정".into(),
+    }
+}
+
 /// Widths of the fixed side panels.
 const SOURCE_PANEL_W: f32 = 340.0;
 const INSPECTOR_W: f32 = 290.0;
@@ -219,6 +240,9 @@ impl Editor {
                                 this.add_from_input(text, cx);
                             })),
                     )
+                    .child(pill(t, "receive", "영상 수신", self.receive).on_click(
+                        cx.listener(|this, _, _, cx| this.set_receive(!this.receive, cx)),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -270,7 +294,10 @@ impl Editor {
             let slot_no = air.iter().position(|a| a.id == s.id).map(|n| n + 1);
             let selected = self.selected.as_deref() == Some(s.id.as_str());
             let status = self.status_of(&s.id);
-            let (meta, badge) = describe(status);
+            let (mut meta, badge) = describe(status);
+            if let Some(view) = self.ingest_view(&s.id) {
+                meta = format!("{} · {meta}", describe_ingest(view));
+            }
             let (badge_bg, badge_fg) = match status {
                 SourceStatus::Live { .. } | SourceStatus::LoginRequired => (t.live_bg, t.live_fg),
                 SourceStatus::Error(_) => (t.live_bg, t.error),
@@ -479,30 +506,39 @@ impl Editor {
                     this.drop_source(&d.id, &drop_id, DropAction::Swap, cx)
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| this.select(&pick_id, cx)))
-                // Head-and-shoulders placeholder until video frames arrive.
-                .child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_end()
-                        .child(
-                            div()
-                                .size(px(r.h * scale * 0.3))
-                                .rounded_full()
-                                .bg(rgb(t.silhouette)),
-                        )
-                        .child(
-                            div()
-                                .mt_1()
-                                .w(px(r.w * scale * 0.62))
-                                .h(px(r.h * scale * 0.3))
-                                .rounded_t_full()
-                                .bg(rgb(t.silhouette)),
-                        ),
-                )
+                .map(|d| match self.previews.get(&s.id) {
+                    // Latest decoded frame, cropped to fill the slot.
+                    Some(p) => d.child(
+                        img(p.image.clone())
+                            .absolute()
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    ),
+                    // Head-and-shoulders placeholder until video frames arrive.
+                    None => d.child(
+                        div()
+                            .absolute()
+                            .size_full()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .size(px(r.h * scale * 0.3))
+                                    .rounded_full()
+                                    .bg(rgb(t.silhouette)),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .w(px(r.w * scale * 0.62))
+                                    .h(px(r.h * scale * 0.3))
+                                    .rounded_t_full()
+                                    .bg(rgb(t.silhouette)),
+                            ),
+                    ),
+                })
                 .child(
                     div()
                         .absolute()
@@ -840,6 +876,20 @@ impl Editor {
             })
             .child(format!("{}초마다 상태 갱신", REFRESH_EVERY.as_secs()))
             .child(format!("출력 {w}×{h} · {}", self.preset().name))
-            .child("영상 수신 미연결 (Phase 0)")
+            .child(if !self.receive {
+                "영상 수신 꺼짐".to_string()
+            } else {
+                let (n, mbps, hardware) = self.ingest_totals();
+                let decode = if hardware {
+                    "GPU 디코딩"
+                } else {
+                    "CPU 디코딩"
+                };
+                if n == 0 {
+                    "영상 수신 대기".to_string()
+                } else {
+                    format!("영상 수신 {n}개 · {mbps:.1}Mbps · {decode}")
+                }
+            })
     }
 }

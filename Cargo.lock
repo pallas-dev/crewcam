@@ -789,13 +789,25 @@ dependencies = [
 name = "crewcam"
 version = "0.1.0"
 dependencies = [
+ "crewcam-decode",
  "crewcam-layout",
  "crewcam-source-soop",
  "gpui",
  "gpui_platform",
+ "image",
  "serde",
  "serde_json",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "crewcam-decode"
+version = "0.1.0"
+dependencies = [
+ "crewcam-source-soop",
+ "image",
+ "thiserror",
+ "windows 0.62.2",
 ]
 
 [[package]]

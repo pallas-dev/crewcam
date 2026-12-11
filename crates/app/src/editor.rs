@@ -1,20 +1,43 @@
 //! Editor state: sources, their live status, presets and settings.
 
 use crate::{
+    ingest::{Ingest, IngestState, Stats},
     state::{self, Saved},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
 };
+use crewcam_decode::PreviewFrame;
 use crewcam_layout::{
     Aspect, LayoutKind, Orientation, Preset, SLOT_SIZE_RANGE,
     order::{self, DropAction, OfflinePolicy, SortMode, Source},
 };
 use crewcam_source_soop::{Broadcast, LookupError, SoopClient, parse_station};
-use gpui::{Context, Entity, SharedString, Subscription, Window, prelude::*};
-use std::{collections::HashMap, time::Duration};
+use gpui::{Context, Entity, RenderImage, SharedString, Subscription, Window, prelude::*};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 /// How often live status is refreshed.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
+/// How often previews are picked up from the ingest workers.
+const PREVIEW_POLL: Duration = Duration::from_millis(33);
+
+/// What the UI shows about one source's video ingest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IngestView {
+    pub state: IngestState,
+    pub stats: Stats,
+}
+
+/// Latest decoded preview of a source.
+pub struct Preview {
+    seq: u64,
+    pub image: Arc<RenderImage>,
+}
+
+fn render_image(frame: PreviewFrame) -> Option<Arc<RenderImage>> {
+    // GPUI expects BGRA bytes in an `Rgba` buffer, which is what we have.
+    let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+}
 
 /// Live status of one source as last reported by SOOP.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +74,11 @@ pub struct Editor {
     pub theme_mode: ThemeMode,
     pub input: Entity<TextInput>,
     pub input_error: Option<SharedString>,
+    /// Receive video for live sources.
+    pub receive: bool,
+    pub previews: HashMap<String, Preview>,
+    pub ingest_views: HashMap<String, IngestView>,
+    ingest: Ingest,
     next_seq: u64,
     client: SoopClient,
     _subscriptions: Vec<Subscription>,
@@ -104,11 +132,16 @@ impl Editor {
             theme_mode: saved.theme,
             input,
             input_error: None,
+            receive: saved.receive,
+            previews: HashMap::new(),
+            ingest_views: HashMap::new(),
+            ingest: Ingest::default(),
             next_seq: saved.next_seq,
             client: SoopClient::new(),
             _subscriptions: subscriptions,
         };
         editor.start_refresh_loop(cx);
+        editor.start_preview_loop(cx);
         editor
     }
 
@@ -139,6 +172,7 @@ impl Editor {
             active_preset: self.preset().id.clone(),
             theme: self.theme_mode,
             next_seq: self.next_seq,
+            receive: self.receive,
         };
         if let Err(e) = state::save(&saved) {
             eprintln!("crewcam: failed to save state: {e}");
@@ -148,7 +182,109 @@ impl Editor {
     /// Call after any user change: saves and re-renders.
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.persist();
+        self.sync_ingest(cx);
         cx.notify();
+    }
+
+    // ---- video ingest ------------------------------------------------------
+
+    /// Starts receiving every visible live source and stops the rest.
+    fn sync_ingest(&mut self, cx: &mut Context<Self>) {
+        let wanted: Vec<String> = if self.receive {
+            self.sources
+                .iter()
+                .filter(|s| s.visible && self.status_of(&s.id).is_live())
+                .map(|s| s.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.ingest.sync(&wanted);
+        self.ingest_views.retain(|id, _| wanted.contains(id));
+        let stale: Vec<String> = self
+            .previews
+            .keys()
+            .filter(|id| !wanted.contains(id))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some(p) = self.previews.remove(&id) {
+                cx.drop_image(p.image, None);
+            }
+        }
+    }
+
+    pub fn set_receive(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.receive = on;
+        self.changed(cx);
+    }
+
+    pub fn ingest_view(&self, id: &str) -> Option<&IngestView> {
+        self.ingest_views.get(id)
+    }
+
+    /// Picks up new previews and stats from the workers.
+    fn poll_ingest(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut dirty = false;
+        let mut fresh = Vec::new();
+        for (id, shared) in self.ingest.iter() {
+            let Ok(mut s) = shared.lock() else { continue };
+            let view = IngestView {
+                state: s.state.clone(),
+                stats: s.stats.clone(),
+            };
+            if self.ingest_views.get(id) != Some(&view) {
+                self.ingest_views.insert(id.clone(), view);
+                dirty = true;
+            }
+            let seen = self.previews.get(id).map(|p| p.seq);
+            if seen != Some(s.frame_seq)
+                && let Some(frame) = s.frame.take()
+            {
+                fresh.push((id.clone(), s.frame_seq, frame));
+            }
+        }
+        for (id, seq, frame) in fresh {
+            let Some(image) = render_image(frame) else {
+                continue;
+            };
+            if let Some(old) = self.previews.insert(id, Preview { seq, image }) {
+                cx.drop_image(old.image, None);
+            }
+            dirty = true;
+        }
+        dirty
+    }
+
+    fn start_preview_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PREVIEW_POLL).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.poll_ingest(cx) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Totals for the status bar: (receiving, Mbit/s, all hardware-decoded).
+    pub fn ingest_totals(&self) -> (usize, f32, bool) {
+        let receiving: Vec<&IngestView> = self
+            .ingest_views
+            .values()
+            .filter(|v| v.state == IngestState::Receiving)
+            .collect();
+        (
+            receiving.len(),
+            receiving.iter().map(|v| v.stats.mbps).sum(),
+            receiving.iter().all(|v| v.stats.hardware),
+        )
     }
 
     // ---- adding / removing sources ----------------------------------------
