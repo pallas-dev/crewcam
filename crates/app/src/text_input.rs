@@ -538,7 +538,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(theme.text_muted).into())
+            (input.placeholder.clone(), rgb(theme.text_faint).into())
         } else {
             (content, style.color)
         };
@@ -670,15 +670,20 @@ impl Render for TextInput {
         div()
             .flex()
             .items_center()
-            .h(px(36.0))
-            .px_3()
+            .h(px(40.0))
+            .px(px(14.0))
             .w_full()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(if focused { t.accent } else { t.pill_border }))
-            .bg(rgb(t.input_bg))
+            .rounded(px(10.0))
+            // Toss input: gray fill, no border until focused.
+            .border(px(1.5))
+            .border_color(if focused {
+                rgb(t.accent).into()
+            } else {
+                gpui::transparent_black()
+            })
+            .bg(rgb(if focused { t.surface } else { t.fill }))
             .text_color(rgb(t.text))
-            .text_sm()
+            .text_size(crate::theme::size::body())
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)

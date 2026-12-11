@@ -25,6 +25,7 @@ fn main() {
         .cloned();
 
     application().run(move |cx: &mut App| {
+        theme::init_font(cx);
         text_input::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
         cx.open_window(
