@@ -1,0 +1,12 @@
+[package]
+name = "crewcam"
+description = "crewcam desktop app (GPUI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crewcam-layout.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true

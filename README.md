@@ -1,0 +1,34 @@
+# crewcam
+
+합방·같이보기용 페이스캠 레이아웃 도구. SOOP 방송국 URL을 넣으면 그 방송을 원본 화질(1080p)로 받아 방송인 얼굴을 따라가며 잘라내고, 여러 명을 프리셋 레이아웃으로 묶어 OBS·프릭샷에 투명 배경 소스 하나로 내보냅니다.
+
+> 다른 방송인의 영상을 송출하는 도구입니다. **상대 방송인의 동의**를 받고, SOOP 이용약관과 초상권·저작권을 지켜서 사용하세요.
+
+## 상태
+
+Phase 0 진행 중. 지금 동작하는 것:
+
+- 레이아웃 엔진 (`crates/layout`): 하단/상단 바, 좌/우 열, 그리드 배치, 슬롯 비율, 자동 줄바꿈·축소, 정렬(수동/A→Z/Z→A/추가순/LIVE 우선), 드래그 이동·교환
+- 방송국 URL 파서 (`crates/source-soop`)
+- GPUI 에디터 셸 (`crates/app`): 샘플 데이터로 미리보기, 프리셋 전환, 드래그로 순서 변경
+
+아직 없는 것: 그리드 수신, 디코딩, 얼굴 감지, 출력(Spout2/웹소스). 계획은 [docs/PLAN.md](docs/PLAN.md).
+
+## 개발 환경 (Windows)
+
+- Rust stable (MSVC 툴체인), Visual Studio Build Tools 2022 (C++ 워크로드)
+- Windows 11의 **스마트 앱 컨트롤이 켜져 있으면** 직접 빌드한 실행 파일과 `build.rs`가 차단됩니다. 꺼야 빌드할 수 있습니다.
+
+```powershell
+cargo run            # 에디터 실행
+cargo test --workspace
+```
+
+## 구조
+
+```
+crates/
+  layout/       슬롯 배치 계산, 소스 정렬 (UI·플랫폼 무관, 단위 테스트)
+  source-soop/  SOOP URL 파싱 → (예정) 라이브 조회, 그리드 수신
+  app/          GPUI 에디터
+```

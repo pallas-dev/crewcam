@@ -1,0 +1,10 @@
+[package]
+name = "crewcam-source-soop"
+description = "SOOP station URL parsing (and, later, stream ingest) for crewcam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
