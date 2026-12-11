@@ -1,8 +1,9 @@
 //! Media Foundation H.264 decoder, D3D11 (DXVA) when available.
 
-use crate::{DecodeError, Nv12};
+use crate::{DecodeError, GpuDevice, GpuFrame, Nv12};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::sync::Arc;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -35,6 +36,8 @@ struct Gpu {
     _device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     _manager: IMFDXGIDeviceManager,
+    /// Keeps a shared device alive while this decoder uses it.
+    _shared: Option<Arc<GpuDevice>>,
     /// CPU-readable copy target, recreated when the frame size changes.
     staging: Option<(ID3D11Texture2D, u32, u32)>,
 }
@@ -52,6 +55,9 @@ struct State {
     stride: usize,
 }
 
+/// Receives every decoded frame while it is still on the GPU.
+pub type GpuSink<'a> = &'a mut dyn FnMut(GpuFrame<'_>);
+
 pub struct MfDecoder {
     state: Option<State>,
 }
@@ -67,7 +73,9 @@ impl Drop for MfDecoder {
 }
 
 impl MfDecoder {
-    pub fn new() -> Result<Self, DecodeError> {
+    /// `shared`: decode on this device (frames can then be used by other
+    /// code on it); `None` creates a private device.
+    pub fn new(shared: Option<Arc<GpuDevice>>) -> Result<Self, DecodeError> {
         unsafe {
             // S_FALSE / RPC_E_CHANGED_MODE are fine: COM is usable either way.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -75,7 +83,7 @@ impl MfDecoder {
         }
         // From here on, Drop shuts MF down again if anything fails.
         let mut me = Self { state: None };
-        me.state = Some(unsafe { State::new()? });
+        me.state = Some(unsafe { State::new(shared)? });
         Ok(me)
     }
 
@@ -83,23 +91,24 @@ impl MfDecoder {
         self.state.as_ref().is_some_and(|s| s.gpu.is_some())
     }
 
-    /// Decodes one access unit. Output frames are dropped unless `want` is
-    /// set; the first one that comes out while it is set goes to `sink` and
-    /// clears it.
+    /// Decodes one access unit. Every output frame decoded on the GPU goes to
+    /// `on_gpu`. Frames are copied to the CPU only while `want` is set: the
+    /// first one that comes out then goes to `sink` and clears it.
     pub fn push(
         &mut self,
         access_unit: &[u8],
         pts: u64,
         want: &mut bool,
+        on_gpu: Option<GpuSink<'_>>,
         sink: &mut dyn FnMut(Nv12<'_>, u64),
     ) -> Result<(), DecodeError> {
         let st = self.state.as_mut().expect("decoder state");
-        unsafe { st.push(access_unit, pts, want, sink) }
+        unsafe { st.push(access_unit, pts, want, on_gpu, sink) }
     }
 }
 
 impl State {
-    unsafe fn new() -> Result<Self, DecodeError> {
+    unsafe fn new(shared: Option<Arc<GpuDevice>>) -> Result<Self, DecodeError> {
         unsafe {
             let mft: IMFTransform =
                 CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
@@ -109,7 +118,7 @@ impl State {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
             // Hardware first; on any failure keep going in software.
-            let gpu = Self::attach_gpu(&mft).ok();
+            let gpu = Self::attach_gpu(&mft, shared).ok();
 
             let input = MFCreateMediaType().map_err(init_err("입력 형식"))?;
             input
@@ -141,13 +150,27 @@ impl State {
         }
     }
 
-    unsafe fn attach_gpu(mft: &IMFTransform) -> windows::core::Result<Gpu> {
+    unsafe fn attach_gpu(
+        mft: &IMFTransform,
+        shared: Option<Arc<GpuDevice>>,
+    ) -> windows::core::Result<Gpu> {
         unsafe {
             let attrs = mft.GetAttributes()?;
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
                 return Err(windows::core::Error::from_hresult(
                     windows::Win32::Foundation::E_NOTIMPL,
                 ));
+            }
+            if let Some(shared) = shared {
+                let manager = shared.manager().clone();
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
+                return Ok(Gpu {
+                    _device: shared.device().clone(),
+                    ctx: shared.context().clone(),
+                    _manager: manager,
+                    _shared: Some(shared),
+                    staging: None,
+                });
             }
             let (mut device, mut ctx) = (None, None);
             D3D11CreateDevice(
@@ -177,6 +200,7 @@ impl State {
                 _device: device,
                 ctx,
                 _manager: manager,
+                _shared: None,
                 staging: None,
             })
         }
@@ -227,11 +251,12 @@ impl State {
         }
     }
 
-    unsafe fn push(
+    unsafe fn push<'s>(
         &mut self,
         access_unit: &[u8],
         pts: u64,
         want: &mut bool,
+        mut on_gpu: Option<&mut (dyn FnMut(GpuFrame<'_>) + 's)>,
         sink: &mut dyn FnMut(Nv12<'_>, u64),
     ) -> Result<(), DecodeError> {
         unsafe {
@@ -254,9 +279,11 @@ impl State {
 
             for _ in 0..8 {
                 match self.mft.ProcessInput(0, &sample, 0) {
-                    Ok(()) => return self.drain(want, sink),
+                    Ok(()) => return self.drain(want, on_gpu.as_deref_mut(), sink),
                     // Full: take frames out, then retry.
-                    Err(e) if e.code() == MF_E_NOTACCEPTING => self.drain(want, sink)?,
+                    Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                        self.drain(want, on_gpu.as_deref_mut(), sink)?
+                    }
                     Err(e) => return Err(DecodeError::Decode(format!("ProcessInput: {e}"))),
                 }
             }
@@ -264,9 +291,10 @@ impl State {
         }
     }
 
-    unsafe fn drain(
+    unsafe fn drain<'s>(
         &mut self,
         want: &mut bool,
+        mut on_gpu: Option<&mut (dyn FnMut(GpuFrame<'_>) + 's)>,
         sink: &mut dyn FnMut(Nv12<'_>, u64),
     ) -> Result<(), DecodeError> {
         unsafe {
@@ -292,6 +320,9 @@ impl State {
                 drop(ManuallyDrop::take(&mut out[0].pEvents));
                 match r {
                     Ok(()) => {
+                        if let (Some(f), Some(s)) = (on_gpu.as_deref_mut(), sample.as_ref()) {
+                            self.emit_gpu(s, f);
+                        }
                         if let (true, Some(s)) = (*want, sample) {
                             let pts = s.GetSampleTime().unwrap_or(0).max(0) as u64;
                             if self.readback(&s, pts, sink)? {
@@ -306,6 +337,38 @@ impl State {
                     Err(e) => return Err(DecodeError::Decode(format!("ProcessOutput: {e}"))),
                 }
             }
+        }
+    }
+
+    /// Hands a GPU-decoded frame to `f` (no-op for software output).
+    unsafe fn emit_gpu(&self, sample: &IMFSample, f: &mut dyn FnMut(GpuFrame<'_>)) {
+        unsafe {
+            if self.gpu.is_none() {
+                return;
+            }
+            let Ok(dx) = sample
+                .GetBufferByIndex(0)
+                .and_then(|b| b.cast::<IMFDXGIBuffer>())
+            else {
+                return;
+            };
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            if dx.GetResource(&ID3D11Texture2D::IID, &mut raw).is_err() || raw.is_null() {
+                return;
+            }
+            let tex = ID3D11Texture2D::from_raw(raw);
+            let Ok(sub) = dx.GetSubresourceIndex() else {
+                return;
+            };
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex.GetDesc(&mut desc);
+            f(GpuFrame {
+                texture: &tex,
+                subresource: sub,
+                width: self.visible.0.min(desc.Width),
+                height: self.visible.1.min(desc.Height),
+                pts: sample.GetSampleTime().unwrap_or(0).max(0) as u64,
+            });
         }
     }
 

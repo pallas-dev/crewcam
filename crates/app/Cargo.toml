@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 crewcam-decode.workspace = true
 crewcam-face.workspace = true
+crewcam-output.workspace = true
 crewcam-layout.workspace = true
 crewcam-source-soop.workspace = true
 gpui.workspace = true

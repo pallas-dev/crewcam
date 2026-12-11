@@ -792,6 +792,7 @@ dependencies = [
  "crewcam-decode",
  "crewcam-face",
  "crewcam-layout",
+ "crewcam-output",
  "crewcam-source-soop",
  "gpui",
  "gpui_platform",
@@ -829,6 +830,17 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "crewcam-output"
+version = "0.1.0"
+dependencies = [
+ "crewcam-decode",
+ "image",
+ "thiserror",
+ "windows 0.62.2",
+ "windows-registry",
 ]
 
 [[package]]

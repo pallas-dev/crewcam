@@ -1,0 +1,105 @@
+//! Sends a test pattern through the real compositor + Spout sender.
+//!
+//! ```text
+//! cargo run -p crewcam-output --example spout_pattern -- [seconds]
+//! ```
+//!
+//! Two slots show a 4-colour NV12 frame (red, green, blue, white quadrants);
+//! the second slot crops only its top-left (red) quarter.
+
+use crewcam_decode::{GpuDevice, Nv12};
+use crewcam_output::{Layout, Output, OutputState, SENDER_NAME, Slot};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// BT.709 limited-range YUV for an RGB colour.
+fn yuv(r: f32, g: f32, b: f32) -> (u8, u8, u8) {
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let u = (b - y) / 1.8556;
+    let v = (r - y) / 1.5748;
+    (
+        (16.0 + 219.0 * y).round() as u8,
+        (128.0 + 224.0 * u).round() as u8,
+        (128.0 + 224.0 * v).round() as u8,
+    )
+}
+
+fn main() {
+    let secs: u64 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let (w, h) = (640usize, 360usize);
+    let colors = [
+        yuv(1.0, 0.0, 0.0),
+        yuv(0.0, 1.0, 0.0),
+        yuv(0.0, 0.0, 1.0),
+        yuv(1.0, 1.0, 1.0),
+    ];
+    let quadrant = |x: usize, y: usize| colors[(y >= h / 2) as usize * 2 + (x >= w / 2) as usize];
+    let mut data = vec![0u8; w * h * 3 / 2];
+    for y in 0..h {
+        for x in 0..w {
+            data[y * w + x] = quadrant(x, y).0;
+        }
+    }
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let (_, u, v) = quadrant(x * 2, y * 2);
+            data[w * h + y * w + x * 2] = u;
+            data[w * h + y * w + x * 2 + 1] = v;
+        }
+    }
+    let frame = Nv12 {
+        data: &data,
+        pitch: w,
+        width: w as u32,
+        height: h as u32,
+        uv_offset: w * h,
+    };
+
+    let gpu = Arc::new(GpuDevice::new().expect("gpu"));
+    let output = Output::start(gpu, SENDER_NAME);
+    output.set_layout(Layout {
+        width: 1920,
+        height: 1080,
+        slots: vec![
+            Slot {
+                source: "a".into(),
+                x: 100.0,
+                y: 100.0,
+                w: 640.0,
+                h: 360.0,
+            },
+            Slot {
+                source: "b".into(),
+                x: 900.0,
+                y: 600.0,
+                w: 300.0,
+                h: 300.0,
+            },
+        ],
+    });
+    output.set_enabled(true);
+    let end = Instant::now() + Duration::from_secs(secs);
+    let mut last_print = Instant::now();
+    while Instant::now() < end {
+        output.submit_cpu("a", &frame, [0.0, 0.0, 1.0, 1.0]);
+        output.submit_cpu("b", &frame, [0.0, 0.0, 0.5, 0.5]);
+        std::thread::sleep(Duration::from_millis(16));
+        if last_print.elapsed() > Duration::from_secs(2) {
+            last_print = Instant::now();
+            match output.state() {
+                OutputState::Sending {
+                    name,
+                    width,
+                    height,
+                    fps,
+                } => {
+                    println!("sending {name} {width}x{height} {fps:.1} fps")
+                }
+                s => println!("{s:?}"),
+            }
+        }
+    }
+}

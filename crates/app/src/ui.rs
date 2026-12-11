@@ -15,6 +15,7 @@ use crewcam_layout::{
     Aspect, LayoutKind, Orientation, compute,
     order::{self, DropAction, OfflinePolicy, SortMode},
 };
+use crewcam_output::{OutputState, SENDER_NAME};
 use gpui::{
     AnyView, Context, Div, ElementId, Entity, FontWeight, ObjectFit, Pixels, Point, SharedString,
     Stateful, Window, div, img, prelude::*, px, rgb, rgba, transparent_black,
@@ -235,6 +236,39 @@ fn icon_button(
         .hover(move |s| s.bg(rgb(hover)))
         .tooltip(tip(tooltip))
         .child(icon(glyph, px(16.0), t.text_sub))
+}
+
+/// One output in the inspector: icon, name and a status line.
+fn output_row(
+    t: &Theme,
+    glyph: Icon,
+    label: &'static str,
+    value: SharedString,
+    active: bool,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(if active {
+            icon_tile(glyph, t.accent_weak, t.accent)
+        } else {
+            icon_tile(glyph, t.fill, t.text_sub)
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(size::caption())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label),
+                )
+                .child(hint(t, value).truncate()),
+        )
 }
 
 /// Layout choice: a picture of the layout over its name.
@@ -1198,29 +1232,6 @@ impl Editor {
             .and_then(|id| air.iter().position(|s| s.id == id))
             .map(|ix| (air[ix].name.clone(), air[ix].id.clone(), rects[ix]));
 
-        let output_row = |glyph: Icon, label: &'static str, value: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(icon_tile(glyph, t.fill, t.text_sub))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(size::caption())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(label),
-                        )
-                        .child(hint(t, value).truncate()),
-                )
-                .child(badge("준비 중", t.fill, t.text_muted))
-        };
-
         card(t)
             .id("inspector")
             .w(px(INSPECTOR_W))
@@ -1362,9 +1373,78 @@ impl Editor {
                     .flex_col()
                     .gap_3()
                     .child(heading("출력"))
-                    .child(output_row(Icon::Broadcast, "OBS · Spout2", "crewcam-main"))
-                    .child(output_row(Icon::Globe, "웹 소스", "http://localhost:7777/out/main")),
+                    .child(self.spout_row(t, cx))
+                    .child(
+                        output_row(
+                            t,
+                            Icon::Globe,
+                            "웹 소스",
+                            "http://localhost:7777/out/main".into(),
+                            false,
+                        )
+                        .child(badge("준비 중", t.fill, t.text_muted)),
+                    ),
             )
+    }
+
+    /// Spout2 output: status line, on/off switch and how to add it in OBS.
+    fn spout_row(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let (status, sending, failed) = match &self.output_state {
+            None => (
+                "GPU 장치를 만들지 못해 쓸 수 없어요".to_string(),
+                false,
+                true,
+            ),
+            Some(OutputState::Off) => ("꺼짐".to_string(), false, false),
+            Some(OutputState::Starting) => ("준비 중…".to_string(), false, false),
+            Some(OutputState::Sending {
+                name: _,
+                width,
+                height,
+                fps,
+            }) => (
+                if *fps >= 0.5 {
+                    format!("{width}×{height} · {fps:.0}fps")
+                } else {
+                    format!("{width}×{height} · 변화 없음")
+                },
+                true,
+                false,
+            ),
+            Some(OutputState::Failed(e)) => (format!("오류: {e}"), false, true),
+        };
+        let available = self.output_state.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                output_row(t, Icon::Broadcast, "OBS · Spout2", status.into(), sending)
+                    .when(available, |d| {
+                        d.child(switch(t, "spout", None, "", self.spout).on_click(cx.listener(
+                            |this, _, _, cx| this.set_spout(!this.spout, cx),
+                        )))
+                    })
+                    .when(!available, |d| {
+                        d.child(badge("사용 불가", t.error_bg, t.error))
+                    }),
+            )
+            .when(failed && available, |d| {
+                d.child(hint(t, "5초 뒤에 다시 시도해요.").text_color(rgb(t.error)))
+            })
+            .when(self.spout && available, |d| {
+                // The real name: another program may already use the default.
+                let name = match &self.output_state {
+                    Some(OutputState::Sending { name, .. }) => name.as_str(),
+                    _ => SENDER_NAME,
+                };
+                d.child(hint(
+                    t,
+                    format!(
+                        "OBS에서 소스 추가 → Spout2 Capture → {name} 을 고르세요. 슬롯 밖은 투명이에요."
+                    ),
+                ))
+            })
     }
 
     fn status_bar(&self, t: &Theme) -> Div {

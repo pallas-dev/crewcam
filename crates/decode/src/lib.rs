@@ -7,11 +7,28 @@
 //! to a small BGRA image for the editor.
 
 #[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
 mod mf;
 mod nv12;
 
+#[cfg(windows)]
+pub use gpu::GpuDevice;
+
 pub use nv12::{Nv12, PixelRect, nv12_crop_to_bgra, nv12_to_bgra_scaled};
 use thiserror::Error;
+
+/// A decoded frame still in GPU memory: one slice of the decoder's NV12
+/// texture array. Valid only during the callback; copy it to keep it.
+#[cfg(windows)]
+pub struct GpuFrame<'a> {
+    pub texture: &'a windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    pub subresource: u32,
+    /// Visible size (the texture may be larger, e.g. 1088 rows).
+    pub width: u32,
+    pub height: u32,
+    pub pts: u64,
+}
 
 /// A decoded frame, shrunk for display. Pixels are BGRA, rows tightly packed.
 #[derive(Clone)]
@@ -59,7 +76,7 @@ impl Decoder {
         #[cfg(windows)]
         {
             Ok(Self {
-                inner: mf::MfDecoder::new()?,
+                inner: mf::MfDecoder::new(None)?,
                 want_preview: false,
                 preview_width: preview_width.max(16),
             })
@@ -69,6 +86,42 @@ impl Decoder {
             let _ = preview_width;
             Err(DecodeError::Unsupported)
         }
+    }
+
+    /// Decoder on a shared [`GpuDevice`], so its frames (see
+    /// [`push_frames`](Self::push_frames)) can be used on that device.
+    #[cfg(windows)]
+    pub fn with_gpu(
+        preview_width: u32,
+        gpu: std::sync::Arc<GpuDevice>,
+    ) -> Result<Self, DecodeError> {
+        Ok(Self {
+            inner: mf::MfDecoder::new(Some(gpu))?,
+            want_preview: false,
+            preview_width: preview_width.max(16),
+        })
+    }
+
+    /// Feeds one access unit. Every frame decoded on the GPU goes to
+    /// `on_gpu`; while `want_cpu` is set, the next frame is also copied to
+    /// the CPU and handed to `on_cpu` (also for software decoding).
+    #[cfg(windows)]
+    pub fn push_frames(
+        &mut self,
+        access_unit: &[u8],
+        pts: u64,
+        want_cpu: bool,
+        on_gpu: &mut dyn FnMut(GpuFrame<'_>),
+        on_cpu: &mut dyn FnMut(Nv12<'_>, u64),
+    ) -> Result<(), DecodeError> {
+        self.want_preview |= want_cpu;
+        self.inner.push(
+            access_unit,
+            pts,
+            &mut self.want_preview,
+            Some(on_gpu),
+            on_cpu,
+        )
     }
 
     /// Whether frames are decoded on the GPU.
@@ -101,6 +154,7 @@ impl Decoder {
                 access_unit,
                 pts,
                 &mut self.want_preview,
+                None,
                 &mut |frame: Nv12<'_>, pts| {
                     ran = true;
                     sink(frame, pts);
@@ -135,6 +189,7 @@ impl Decoder {
                 access_unit,
                 pts,
                 &mut self.want_preview,
+                None,
                 &mut |frame: Nv12<'_>, pts| {
                     let (w, h, bgra) = nv12_to_bgra_scaled(&frame, width);
                     out = Some(PreviewFrame {

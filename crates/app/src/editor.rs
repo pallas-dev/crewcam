@@ -12,6 +12,7 @@ use crewcam_layout::{
     Aspect, LayoutKind, Orientation, Preset, SLOT_SIZE_RANGE,
     order::{self, DropAction, OfflinePolicy, SortMode, Source},
 };
+use crewcam_output::{Layout as OutputLayout, OutputState, Slot as OutputSlot};
 use crewcam_source_soop::{Broadcast, LookupError, SoopClient, parse_station};
 use gpui::{Context, Entity, RenderImage, SharedString, Subscription, Window, prelude::*};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -79,6 +80,10 @@ pub struct Editor {
     pub receive: bool,
     pub face_follow: bool,
     pub face_size: FaceSize,
+    /// Spout2 output switched on.
+    pub spout: bool,
+    /// What the Spout2 output last reported; `None` without a GPU device.
+    pub output_state: Option<OutputState>,
     pub previews: HashMap<String, Preview>,
     pub ingest_views: HashMap<String, IngestView>,
     ingest: Ingest,
@@ -109,6 +114,11 @@ impl Editor {
                 },
             ),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            // Unregister the Spout sender before the process goes away.
+            cx.on_app_quit(|this: &mut Self, _| {
+                this.ingest.shutdown();
+                async {}
+            }),
         ];
 
         let wanted = start_preset.unwrap_or(saved.active_preset);
@@ -140,9 +150,11 @@ impl Editor {
             receive: saved.receive,
             face_follow: saved.face_follow,
             face_size: saved.face_size,
+            spout: saved.spout,
+            output_state: None,
             previews: HashMap::new(),
             ingest_views: HashMap::new(),
-            ingest: Ingest::default(),
+            ingest: Ingest::new(),
             next_seq: saved.next_seq,
             client: SoopClient::new(),
             _subscriptions: subscriptions,
@@ -182,6 +194,7 @@ impl Editor {
             receive: self.receive,
             face_follow: self.face_follow,
             face_size: self.face_size,
+            spout: self.spout,
         };
         if let Err(e) = state::save(&saved) {
             eprintln!("crewcam: failed to save state: {e}");
@@ -215,6 +228,7 @@ impl Editor {
             Vec::new()
         };
         self.ingest.sync(&wanted);
+        self.sync_output(&wanted);
         self.ingest_views.retain(|id, _| wanted.contains(id));
         let stale: Vec<String> = self
             .previews
@@ -227,6 +241,41 @@ impl Editor {
                 cx.drop_image(p.image, None);
             }
         }
+    }
+
+    /// Hands the output the current canvas: every on-air slot whose video
+    /// is being received, at its place in the active preset.
+    fn sync_output(&self, receiving: &[String]) {
+        let Some(output) = self.ingest.output() else {
+            return;
+        };
+        let preset = self.preset();
+        let (w, h) = preset.orientation.canvas_size();
+        let display = order::sorted(&self.sources, self.sort);
+        let air = order::on_air(&display, self.offline);
+        let slots = air
+            .iter()
+            .zip(crewcam_layout::compute(preset, air.len()))
+            .filter(|(s, _)| receiving.contains(&s.id))
+            .map(|(s, r)| OutputSlot {
+                source: s.id.clone(),
+                x: r.x,
+                y: r.y,
+                w: r.w,
+                h: r.h,
+            })
+            .collect();
+        output.set_layout(OutputLayout {
+            width: w as u32,
+            height: h as u32,
+            slots,
+        });
+        output.set_enabled(self.spout);
+    }
+
+    pub fn set_spout(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.spout = on;
+        self.changed(cx);
     }
 
     pub fn set_receive(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -259,6 +308,11 @@ impl Editor {
     /// Picks up new previews and stats from the workers.
     fn poll_ingest(&mut self, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
+        let output_state = self.ingest.output().map(|o| o.state());
+        if output_state != self.output_state {
+            self.output_state = output_state;
+            dirty = true;
+        }
         let mut fresh = Vec::new();
         for (id, shared) in self.ingest.iter() {
             let Ok(mut s) = shared.lock() else { continue };

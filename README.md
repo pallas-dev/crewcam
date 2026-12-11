@@ -13,6 +13,7 @@ Phase 0 진행 중. 지금 동작하는 것:
 - **그리드 수신** (`grid`, `media`): SOOP 그리드 에이전트로 1080p60 H.264 원본 수신. 1440p 방송은 1080p 화질을 자동으로 고르고, 여러 채널 동시 수신 지원 (5채널 확인)
 - **GPU 디코딩** (`crates/decode`): Media Foundation H.264 + D3D11(DXVA) 하드웨어 디코딩, 미리보기용 축소 BGRA 변환. GPU가 안 되면 소프트웨어로 대체
 - **얼굴 맞춤** (`crates/face`): YuNet 얼굴 감지(OpenCV Zoo, MIT, 230KB 모델 내장)를 Windows 내장 ONNX 런타임(WinML)으로 실행. 추가 DLL·모델 다운로드 없음. 한 사람을 골라 따라가며 흔들림 없이(데드존 + 부드러운 이동) 슬롯 비율에 맞춰 상반신으로 자르고, 얼굴이 없으면 전체 화면으로 돌아감. WinML을 못 쓰면 Windows 내장 FaceDetector로 대체
+- **Spout2 출력** (`crates/output`): 모든 슬롯의 얼굴 크롭을 GPU에서 1920×1080(세로형 1080×1920) 투명 캔버스 하나로 합성해 Spout2 송출자 `crewcam-main`으로 최대 60fps 송출. 디코딩된 프레임을 CPU로 내리지 않음. OBS에서 「Spout2 Capture」로 받음. 오른쪽 패널 「출력」에서 켜고 끄며, 끄거나 종료하면 송출자 목록에서 바로 빠짐
 - **SOOP 런처 자동 실행**: 그리드 런처(`SOOPLiveLauncher.exe`)가 꺼져 있으면 레지스트리(시작프로그램·설치 정보·`sooplive://`)와 기본 설치 경로에서 찾아 자동으로 실행. `CREWCAM_SOOP_LAUNCHER`로 경로 지정 가능
 - GPUI 에디터 (`crates/app`):
   - URL 입력(한글 IME 지원) → 실제 SOOP 조회 → 소스 추가, 30초마다 LIVE 상태 갱신
@@ -23,7 +24,7 @@ Phase 0 진행 중. 지금 동작하는 것:
   - 자체 제작 SVG 아이콘·로고 (`crates/app/assets`, 24px 그리드 아웃라인, 바이너리에 내장)
   - 소스·프리셋·테마를 `%APPDATA%\crewcam\state.json`에 저장 (`CREWCAM_STATE`로 경로 변경 가능)
 
-아직 없는 것: 출력(Spout2/웹소스). 계획은 [docs/PLAN.md](docs/PLAN.md).
+아직 없는 것: 웹소스·가상캠 출력. 계획은 [docs/PLAN.md](docs/PLAN.md).
 
 ```powershell
 # SOOP 조회만 따로 시험하기
@@ -37,6 +38,10 @@ cargo run -p crewcam-decode --example grid_decode -- <아이디> 6 .\frame.png
 
 # 얼굴 감지 시험. 10초 받고 얼굴 표시한 전체 화면과 1:1 크롭을 PNG로 저장, 감지 시간 출력
 cargo run -p crewcam-face --release --example face_probe -- <아이디> 10 . 1.0
+
+# Spout2 시험: 테스트 패턴 송출 / crewcam-main 수신해서 fps 측정·PNG 저장
+cargo run -p crewcam-output --example spout_pattern -- 30
+cargo run -p crewcam-output --example spout_receive -- crewcam-main .\spout.png
 ```
 
 ## 개발 환경 (Windows)
@@ -57,6 +62,7 @@ crates/
   source-soop/  SOOP URL 파싱, 라이브 조회, 그리드 에이전트 수신, 프레임/H.264 파싱
   decode/       H.264 하드웨어 디코딩 (Media Foundation + D3D11), NV12 → BGRA 축소
   face/         얼굴 감지 (YuNet on WinML, Windows FaceDetector 대체), 얼굴 따라가기 크롭 계산
+  output/       GPU 합성 (NV12 → RGB 셰이더, 크롭·배치), Spout2 송출자
   app/          GPUI 에디터, 소스별 수신 스레드(ingest)
 ```
 

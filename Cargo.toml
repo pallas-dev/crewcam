@@ -5,6 +5,7 @@ members = [
     "crates/source-soop",
     "crates/decode",
     "crates/face",
+    "crates/output",
     "crates/app",
 ]
 default-members = ["crates/app"]
@@ -20,6 +21,7 @@ crewcam-layout = { path = "crates/layout" }
 crewcam-source-soop = { path = "crates/source-soop" }
 crewcam-decode = { path = "crates/decode" }
 crewcam-face = { path = "crates/face" }
+crewcam-output = { path = "crates/output" }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 serde = { version = "1.0.230", features = ["derive"] }

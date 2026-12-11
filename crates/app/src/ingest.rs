@@ -8,14 +8,17 @@
 //! reconnect on their own until stopped.
 
 use crewcam_decode::{
-    Decoder, Nv12, PixelRect, PreviewFrame, nv12_crop_to_bgra, nv12_to_bgra_scaled,
+    Decoder, GpuDevice, GpuFrame, Nv12, PixelRect, PreviewFrame, nv12_crop_to_bgra,
+    nv12_to_bgra_scaled,
 };
 use crewcam_face::{DETECT_WIDTH, FaceDetector, Framing, Image, Rect, Tracker};
+use crewcam_output::{Output, SENDER_NAME};
 use crewcam_source_soop::{
     SoopClient,
     grid::{self, AgentPorts, GridError, GridEvent, Quality},
     media::{self, FrameKind},
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
@@ -158,22 +161,60 @@ struct Worker {
     shared: SharedHandle,
 }
 
-/// The set of running workers.
-#[derive(Default)]
+/// The set of running workers, plus the GPU device they decode on and the
+/// Spout2 output they feed.
 pub struct Ingest {
     workers: HashMap<String, Worker>,
     /// Agent ports, discovered once through the launcher and shared.
     ports: Arc<Mutex<Option<AgentPorts>>>,
     pub settings: Arc<Settings>,
+    gpu: Option<Arc<GpuDevice>>,
+    output: Option<Arc<Output>>,
 }
 
 impl Drop for Ingest {
     fn drop(&mut self) {
         self.sync(&[]);
+        self.shutdown();
     }
 }
 
 impl Ingest {
+    pub fn new() -> Self {
+        // Made on its own thread: setup joins the COM multithreaded
+        // apartment, which the UI thread must not.
+        let gpu = match thread::spawn(GpuDevice::new).join() {
+            Ok(Ok(gpu)) => Some(Arc::new(gpu)),
+            Ok(Err(e)) => {
+                eprintln!("crewcam: no shared GPU device, Spout2 output is off: {e}");
+                None
+            }
+            Err(_) => None,
+        };
+        let output = gpu
+            .clone()
+            .map(|gpu| Arc::new(Output::start(gpu, SENDER_NAME)));
+        Self {
+            workers: HashMap::new(),
+            ports: Arc::default(),
+            settings: Arc::default(),
+            gpu,
+            output,
+        }
+    }
+
+    /// The Spout2 output, if the GPU device could be created.
+    pub fn output(&self) -> Option<&Output> {
+        self.output.as_deref()
+    }
+
+    /// Stops the output so its Spout sender is unregistered before exit.
+    pub fn shutdown(&self) {
+        if let Some(o) = &self.output {
+            o.shutdown();
+        }
+    }
+
     /// Runs exactly the workers in `wanted`: starts missing ones, stops the rest.
     pub fn sync(&mut self, wanted: &[String]) {
         self.workers.retain(|id, w| {
@@ -197,6 +238,8 @@ impl Ingest {
                 shared: worker.shared.clone(),
                 ports: self.ports.clone(),
                 settings: self.settings.clone(),
+                gpu: self.gpu.clone(),
+                output: self.output.clone(),
             };
             let spawned = thread::Builder::new()
                 .name(format!("ingest-{id}"))
@@ -218,6 +261,8 @@ struct WorkerCtx {
     shared: SharedHandle,
     ports: Arc<Mutex<Option<AgentPorts>>>,
     settings: Arc<Settings>,
+    gpu: Option<Arc<GpuDevice>>,
+    output: Option<Arc<Output>>,
 }
 
 impl WorkerCtx {
@@ -340,12 +385,42 @@ fn agent_ports(ports: &Mutex<Option<AgentPorts>>) -> Result<AgentPorts, String> 
     Ok(p)
 }
 
-/// Per-session face-following state.
+/// Per-session framing state.
 struct Follow {
     tracker: Tracker,
+    /// Used while face following is off: never fed, so it always gives
+    /// the centered crop (what the preview's cover fit shows).
+    center: Tracker,
     /// Time of the last detection fed to the tracker.
     fed: f64,
     last_sent: Option<Instant>,
+    /// Crop of the latest decoded frame, normalized.
+    crop: Rect,
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Self {
+            tracker: Tracker::default(),
+            center: Tracker::default(),
+            fed: f64::NEG_INFINITY,
+            last_sent: None,
+            crop: Rect::FULL,
+        }
+    }
+}
+
+/// A decoder on the shared GPU device when there is one, so frames can go
+/// to the output without leaving the GPU. Returns whether it is shared.
+fn new_decoder(ctx: &WorkerCtx) -> Result<(Decoder, bool), String> {
+    if let Some(gpu) = &ctx.gpu
+        && let Ok(d) = Decoder::with_gpu(PREVIEW_WIDTH, gpu.clone())
+    {
+        return Ok((d, true));
+    }
+    Decoder::new(PREVIEW_WIDTH)
+        .map(|d| (d, false))
+        .map_err(|e| e.to_string())
 }
 
 fn session(
@@ -376,18 +451,14 @@ fn session(
     };
     sess.set_buffer_left(2.0);
 
-    let mut decoder = Decoder::new(PREVIEW_WIDTH).map_err(|e| e.to_string())?;
+    let (mut decoder, mut shared_gpu) = new_decoder(ctx)?;
     ctx.update(|s| {
         s.state = IngestState::Receiving;
         s.stats.hardware = decoder.is_hardware();
     });
 
     let clock = Instant::now();
-    let mut follow = Follow {
-        tracker: Tracker::default(),
-        fed: f64::NEG_INFINITY,
-        last_sent: None,
-    };
+    let follow = RefCell::new(Follow::default());
     let mut started = false; // decoding starts at a keyframe
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
     let (mut window_start, mut frames, mut bytes) = (Instant::now(), 0u32, 0usize);
@@ -419,14 +490,54 @@ fn session(
                     if !started {
                         continue;
                     }
-                    let want = last_preview.elapsed() >= PREVIEW_INTERVAL;
+                    if ctx.settings.face_follow() && face.is_none() {
+                        *face = FaceWorker::start(&ctx.id);
+                    }
+                    let face = face.as_ref();
+                    let output = ctx.output.as_deref().filter(|o| o.wants(&ctx.id));
+                    let gpu_frames = shared_gpu && decoder.is_hardware();
+                    let preview_due = last_preview.elapsed() >= PREVIEW_INTERVAL;
+                    // Software decoding: every frame the output shows comes from the CPU.
+                    let cpu_output = output.filter(|_| !gpu_frames);
+                    let want_cpu = preview_due || cpu_output.is_some();
+
                     let mut preview = None;
-                    let pushed = decoder.push_with(f.payload, f.pts, want, &mut |frame, pts| {
-                        let t = clock.elapsed().as_secs_f64();
-                        preview = Some(make_preview(ctx, face, &mut follow, &frame, pts, t));
-                    });
+                    let pushed = decoder.push_frames(
+                        f.payload,
+                        f.pts,
+                        want_cpu,
+                        &mut |frame: GpuFrame<'_>| {
+                            if !gpu_frames {
+                                return;
+                            }
+                            let t = clock.elapsed().as_secs_f64();
+                            let aspect = frame.width as f32 / frame.height.max(1) as f32;
+                            let crop = update_crop(ctx, face, &mut follow.borrow_mut(), aspect, t);
+                            if let Some(out) = output {
+                                out.submit_gpu(&ctx.id, &frame, [crop.x, crop.y, crop.w, crop.h]);
+                            }
+                        },
+                        &mut |frame: Nv12<'_>, pts| {
+                            let t = clock.elapsed().as_secs_f64();
+                            let mut follow = follow.borrow_mut();
+                            if !gpu_frames {
+                                let aspect = frame.width as f32 / frame.height.max(1) as f32;
+                                update_crop(ctx, face, &mut follow, aspect, t);
+                            }
+                            if let Some(fw) = face {
+                                send_detection(ctx, fw, &mut follow, &frame, t);
+                            }
+                            let crop = follow.crop;
+                            if let Some(out) = cpu_output {
+                                out.submit_cpu(&ctx.id, &frame, [crop.x, crop.y, crop.w, crop.h]);
+                            }
+                            if preview_due {
+                                preview = Some(make_preview(ctx, crop, &frame, pts));
+                            }
+                        },
+                    );
                     match pushed {
-                        Ok(_) => {
+                        Ok(()) => {
                             if let Some(p) = preview {
                                 last_preview = Instant::now();
                                 ctx.update(|s| {
@@ -437,7 +548,7 @@ fn session(
                         }
                         Err(_) => {
                             // Start over cleanly from the next keyframe.
-                            decoder = Decoder::new(PREVIEW_WIDTH).map_err(|e| e.to_string())?;
+                            (decoder, shared_gpu) = new_decoder(ctx)?;
                             started = false;
                         }
                     }
@@ -452,7 +563,7 @@ fn session(
         let elapsed = window_start.elapsed();
         if elapsed >= Duration::from_secs(1) {
             let secs = elapsed.as_secs_f32();
-            let face_state = face_state(ctx, face, &follow, clock.elapsed().as_secs_f64());
+            let face_state = face_state(ctx, face, &follow.borrow(), clock.elapsed().as_secs_f64());
             let detector = face
                 .as_ref()
                 .and_then(|f| f.status.lock().ok()?.clone()?.ok());
@@ -486,72 +597,77 @@ fn face_state(ctx: &WorkerCtx, face: &Option<FaceWorker>, follow: &Follow, t: f6
     }
 }
 
-/// Builds the preview for a decoded frame: the face-following crop when
-/// face following is on, else the whole frame.
-fn make_preview(
+/// Moves the crop for a new frame: follows the face when face following is
+/// on, else the centered crop. Runs for every decoded frame, so the output
+/// moves smoothly at the full frame rate.
+fn update_crop(
     ctx: &WorkerCtx,
-    face: &mut Option<FaceWorker>,
+    face: Option<&FaceWorker>,
     follow: &mut Follow,
-    frame: &Nv12<'_>,
-    pts: u64,
+    frame_aspect: f32,
     t: f64,
-) -> PreviewFrame {
-    let full = || {
+) -> Rect {
+    let aspect = ctx.settings.aspect().clamp(0.2, 5.0);
+    let crop = if ctx.settings.face_follow() {
+        // Feed any new detection to the tracker.
+        let latest = face.and_then(|fw| fw.result.lock().ok().and_then(|r| r.clone()));
+        if let Some((faces, at)) = latest
+            && at > follow.fed
+        {
+            follow.tracker.update(&faces, frame_aspect, at);
+            follow.fed = at;
+        }
+        follow.tracker.framing.face_height = ctx.settings.face_height();
+        follow.tracker.crop(aspect, frame_aspect, t)
+    } else {
+        follow.center.crop(aspect, frame_aspect, t)
+    };
+    follow.crop = crop;
+    crop
+}
+
+/// Hands a small copy of the frame to the detector a few times a second.
+fn send_detection(ctx: &WorkerCtx, fw: &FaceWorker, follow: &mut Follow, frame: &Nv12<'_>, t: f64) {
+    if !ctx.settings.face_follow()
+        || follow
+            .last_sent
+            .is_some_and(|s| s.elapsed() < DETECT_INTERVAL)
+    {
+        return;
+    }
+    let (width, height, bgra) = nv12_to_bgra_scaled(frame, DETECT_WIDTH);
+    match fw.jobs.try_send((
+        Image {
+            width,
+            height,
+            bgra,
+        },
+        t,
+    )) {
+        Ok(()) | Err(TrySendError::Full(_)) => follow.last_sent = Some(Instant::now()),
+        Err(TrySendError::Disconnected(_)) => {}
+    }
+}
+
+/// Builds the preview for a decoded frame: the face-following crop when
+/// face following is on, else the whole frame (the UI cover-fits it).
+fn make_preview(ctx: &WorkerCtx, crop: Rect, frame: &Nv12<'_>, pts: u64) -> PreviewFrame {
+    if !ctx.settings.face_follow() {
         let (width, height, bgra) = nv12_to_bgra_scaled(frame, PREVIEW_WIDTH);
-        PreviewFrame {
+        return PreviewFrame {
             width,
             height,
             bgra,
             pts,
-        }
-    };
-    if !ctx.settings.face_follow() {
-        return full();
+        };
     }
-    if face.is_none() {
-        *face = FaceWorker::start(&ctx.id);
-    }
-    let Some(fw) = face.as_ref() else {
-        return full();
-    };
-    let frame_aspect = frame.width as f32 / frame.height.max(1) as f32;
-
-    // Hand a small copy to the detector a few times a second.
-    if follow
-        .last_sent
-        .is_none_or(|s| s.elapsed() >= DETECT_INTERVAL)
-    {
-        let (width, height, bgra) = nv12_to_bgra_scaled(frame, DETECT_WIDTH);
-        match fw.jobs.try_send((
-            Image {
-                width,
-                height,
-                bgra,
-            },
-            t,
-        )) {
-            Ok(()) | Err(TrySendError::Full(_)) => follow.last_sent = Some(Instant::now()),
-            Err(TrySendError::Disconnected(_)) => {}
-        }
-    }
-    // Feed any new detection to the tracker.
-    let latest = fw.result.lock().ok().and_then(|r| r.clone());
-    if let Some((faces, at)) = latest
-        && at > follow.fed
-    {
-        follow.tracker.update(&faces, frame_aspect, at);
-        follow.fed = at;
-    }
-
-    follow.tracker.framing.face_height = ctx.settings.face_height();
     let aspect = ctx.settings.aspect().clamp(0.2, 5.0);
-    let c = follow.tracker.crop(aspect, frame_aspect, t);
     let (fw_px, fh_px) = (frame.width as f32, frame.height as f32);
     let rect = PixelRect {
-        x: (c.x * fw_px) as u32,
-        y: (c.y * fh_px) as u32,
-        w: ((c.w * fw_px).round() as u32).max(1),
-        h: ((c.h * fh_px).round() as u32).max(1),
+        x: (crop.x * fw_px) as u32,
+        y: (crop.y * fh_px) as u32,
+        w: ((crop.w * fw_px).round() as u32).max(1),
+        h: ((crop.h * fh_px).round() as u32).max(1),
     };
     // Never upscale: a small crop stays at its own resolution.
     let height = CROP_HEIGHT.min(rect.h).max(1);

@@ -1,0 +1,417 @@
+//! GPU compositor: draws each source's crop into its slot on a transparent
+//! BGRA canvas. Sources stay NV12 on the GPU; the pixel shader converts
+//! BT.709 limited-range YUV to RGB and averages four taps per pixel so
+//! downscaled crops stay smooth.
+
+use crewcam_decode::{GpuFrame, Nv12};
+use thiserror::Error;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
+};
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+    DXGI_SAMPLE_DESC,
+};
+use windows::core::PCSTR;
+
+#[derive(Debug, Error)]
+pub enum CompositorError {
+    #[error("셰이더 컴파일 실패: {0}")]
+    Shader(String),
+    #[error("GPU 리소스: {0}")]
+    Resource(String),
+}
+
+fn res(e: windows::core::Error) -> CompositorError {
+    CompositorError::Resource(e.to_string())
+}
+
+const SHADER: &str = r#"
+cbuffer Slot : register(b0) {
+    float4 dst; // x0, y0, x1, y1 in clip space
+    float4 src; // u0, v0, u1, v1
+};
+struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+VOut vs(uint id : SV_VertexID) {
+    float2 t = float2(id & 1, id >> 1);
+    VOut o;
+    o.pos = float4(lerp(dst.x, dst.z, t.x), lerp(dst.y, dst.w, t.y), 0, 1);
+    o.uv = lerp(src.xy, src.zw, t);
+    return o;
+}
+Texture2D<float> texY : register(t0);
+Texture2D<float2> texUV : register(t1);
+SamplerState samp : register(s0);
+float3 rgb(float2 uv) {
+    float y = (texY.Sample(samp, uv) - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 c = (texUV.Sample(samp, uv) - 128.0 / 255.0) * (255.0 / 224.0);
+    return saturate(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x));
+}
+float4 ps(VOut i) : SV_Target {
+    float2 dx = ddx(i.uv) * 0.25;
+    float2 dy = ddy(i.uv) * 0.25;
+    float3 c = rgb(i.uv - dx - dy) + rgb(i.uv + dx - dy) + rgb(i.uv - dx + dy) + rgb(i.uv + dx + dy);
+    return float4(c * 0.25, 1);
+}
+"#;
+
+fn compile(entry: &str, target: &str) -> Result<ID3DBlob, CompositorError> {
+    let entry = std::ffi::CString::new(entry).expect("ascii");
+    let target = std::ffi::CString::new(target).expect("ascii");
+    let (mut code, mut errors) = (None, None);
+    let r = unsafe {
+        D3DCompile(
+            SHADER.as_ptr().cast(),
+            SHADER.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry.as_ptr().cast()),
+            PCSTR(target.as_ptr().cast()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = r {
+        let msg = errors
+            .map(|b: ID3DBlob| unsafe {
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    b.GetBufferPointer().cast::<u8>(),
+                    b.GetBufferSize(),
+                ))
+                .into_owned()
+            })
+            .unwrap_or_else(|| e.to_string());
+        return Err(CompositorError::Shader(msg));
+    }
+    code.ok_or_else(|| CompositorError::Shader("빈 결과".into()))
+}
+
+fn blob_bytes(b: &ID3DBlob) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()) }
+}
+
+/// One source's latest frame, NV12 on the GPU, with views on both planes.
+#[derive(Clone)]
+pub struct SourceTexture {
+    texture: ID3D11Texture2D,
+    pub y: ID3D11ShaderResourceView,
+    pub uv: ID3D11ShaderResourceView,
+    pub width: u32,
+    pub height: u32,
+}
+
+// SAFETY: D3D11 resources are free-threaded; the context they are used with
+// is protected by ID3D11Multithread.
+unsafe impl Send for SourceTexture {}
+
+impl SourceTexture {
+    /// `width`/`height` are rounded down to even (NV12 requirement).
+    pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self, CompositorError> {
+        let (width, height) = (width.max(2) & !1, height.max(2) & !1);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(res)?;
+        let texture = texture.ok_or_else(|| CompositorError::Resource("NV12 텍스처".into()))?;
+        // In D3D11 the view format picks the plane: R8 = luma, R8G8 = chroma.
+        let view = |format| -> Result<ID3D11ShaderResourceView, CompositorError> {
+            let d = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                    },
+                },
+            };
+            let mut v = None;
+            unsafe { device.CreateShaderResourceView(&texture, Some(&d), Some(&mut v)) }
+                .map_err(res)?;
+            v.ok_or_else(|| CompositorError::Resource("SRV".into()))
+        };
+        Ok(Self {
+            y: view(DXGI_FORMAT_R8_UNORM)?,
+            uv: view(DXGI_FORMAT_R8G8_UNORM)?,
+            texture,
+            width,
+            height,
+        })
+    }
+
+    /// GPU copy of a decoded frame (must be called before the decoder reuses it).
+    pub fn copy_from(&self, ctx: &ID3D11DeviceContext, frame: &GpuFrame<'_>) {
+        let b = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: self.width.min(frame.width & !1),
+            bottom: self.height.min(frame.height & !1),
+            back: 1,
+        };
+        unsafe {
+            ctx.CopySubresourceRegion(
+                &self.texture,
+                0,
+                0,
+                0,
+                0,
+                frame.texture,
+                frame.subresource,
+                Some(&b),
+            );
+        }
+    }
+
+    /// Upload of a CPU frame (software decoding).
+    pub fn upload(&self, ctx: &ID3D11DeviceContext, src: &Nv12<'_>) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        // Tightly packed Y plane followed by the UV plane, as UpdateSubresource
+        // expects for planar formats.
+        let mut packed = vec![0u8; w * h * 3 / 2];
+        for y in 0..h {
+            let s = y * src.pitch;
+            if let Some(row) = src.data.get(s..s + w) {
+                packed[y * w..(y + 1) * w].copy_from_slice(row);
+            }
+        }
+        for y in 0..h / 2 {
+            let s = src.uv_offset + y * src.pitch;
+            if let Some(row) = src.data.get(s..s + w) {
+                let d = w * h + y * w;
+                packed[d..d + w].copy_from_slice(row);
+            }
+        }
+        unsafe {
+            ctx.UpdateSubresource(&self.texture, 0, None, packed.as_ptr().cast(), w as u32, 0);
+        }
+    }
+}
+
+/// One slot to draw.
+pub struct Draw {
+    /// Destination in canvas pixels: x, y, w, h.
+    pub dst: [f32; 4],
+    /// Source crop, normalized: x, y, w, h.
+    pub crop: [f32; 4],
+    pub source: SourceTexture,
+}
+
+#[repr(C)]
+struct SlotConstants {
+    dst: [f32; 4],
+    src: [f32; 4],
+}
+
+struct Target {
+    texture: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    width: u32,
+    height: u32,
+}
+
+pub struct Compositor {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    raster: ID3D11RasterizerState,
+    constants: ID3D11Buffer,
+    target: Option<Target>,
+}
+
+// SAFETY: see SourceTexture.
+unsafe impl Send for Compositor {}
+
+impl Compositor {
+    pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext) -> Result<Self, CompositorError> {
+        let vs_code = compile("vs", "vs_4_0")?;
+        let ps_code = compile("ps", "ps_4_0")?;
+        unsafe {
+            let (mut vs, mut ps) = (None, None);
+            device
+                .CreateVertexShader(blob_bytes(&vs_code), None, Some(&mut vs))
+                .map_err(res)?;
+            device
+                .CreatePixelShader(blob_bytes(&ps_code), None, Some(&mut ps))
+                .map_err(res)?;
+            let sd = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut sampler = None;
+            device
+                .CreateSamplerState(&sd, Some(&mut sampler))
+                .map_err(res)?;
+            let rd = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            };
+            let mut raster = None;
+            device
+                .CreateRasterizerState(&rd, Some(&mut raster))
+                .map_err(res)?;
+            let bd = D3D11_BUFFER_DESC {
+                ByteWidth: size_of::<SlotConstants>() as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let mut constants = None;
+            device
+                .CreateBuffer(&bd, None, Some(&mut constants))
+                .map_err(res)?;
+            let missing = || CompositorError::Resource("생성 실패".into());
+            Ok(Self {
+                device: device.clone(),
+                ctx: ctx.clone(),
+                vs: vs.ok_or_else(missing)?,
+                ps: ps.ok_or_else(missing)?,
+                sampler: sampler.ok_or_else(missing)?,
+                raster: raster.ok_or_else(missing)?,
+                constants: constants.ok_or_else(missing)?,
+                target: None,
+            })
+        }
+    }
+
+    fn target(&mut self, width: u32, height: u32) -> Result<&Target, CompositorError> {
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|t| (t.width, t.height) != (width, height))
+        {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture = None;
+            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(res)?;
+            let texture = texture.ok_or_else(|| CompositorError::Resource("캔버스".into()))?;
+            let mut rtv = None;
+            unsafe {
+                self.device
+                    .CreateRenderTargetView(&texture, None, Some(&mut rtv))
+            }
+            .map_err(res)?;
+            self.target = Some(Target {
+                texture,
+                rtv: rtv.ok_or_else(|| CompositorError::Resource("RTV".into()))?,
+                width,
+                height,
+            });
+        }
+        Ok(self.target.as_ref().expect("target"))
+    }
+
+    /// Draws `draws` on a cleared, transparent `width`×`height` canvas and
+    /// returns the canvas texture.
+    pub fn render(
+        &mut self,
+        width: u32,
+        height: u32,
+        draws: &[Draw],
+    ) -> Result<ID3D11Texture2D, CompositorError> {
+        let (texture, rtv) = {
+            let t = self.target(width, height)?;
+            (t.texture.clone(), t.rtv.clone())
+        };
+        let ctx = &self.ctx;
+        let (fw, fh) = (width as f32, height as f32);
+        unsafe {
+            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.OMSetBlendState(None, None, 0xffff_ffff);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: fw,
+                Height: fh,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            ctx.RSSetState(&self.raster);
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+
+            for d in draws {
+                let [x, y, w, h] = d.dst;
+                let [cx, cy, cw, ch] = d.crop;
+                let c = SlotConstants {
+                    dst: [
+                        x / fw * 2.0 - 1.0,
+                        1.0 - y / fh * 2.0,
+                        (x + w) / fw * 2.0 - 1.0,
+                        1.0 - (y + h) / fh * 2.0,
+                    ],
+                    src: [cx, cy, cx + cw, cy + ch],
+                };
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if ctx
+                    .Map(
+                        &self.constants,
+                        0,
+                        D3D11_MAP_WRITE_DISCARD,
+                        0,
+                        Some(&mut mapped),
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                std::ptr::write(mapped.pData.cast::<SlotConstants>(), c);
+                ctx.Unmap(&self.constants, 0);
+                ctx.PSSetShaderResources(
+                    0,
+                    Some(&[Some(d.source.y.clone()), Some(d.source.uv.clone())]),
+                );
+                ctx.Draw(4, 0);
+            }
+            // Unbind so sources can be written again without hazards.
+            ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.OMSetRenderTargets(None, None);
+        }
+        Ok(texture)
+    }
+}

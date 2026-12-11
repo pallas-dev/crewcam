@@ -23,6 +23,8 @@ pub struct Saved {
     /// Crop each slot around the broadcaster's face.
     pub face_follow: bool,
     pub face_size: FaceSize,
+    /// Publish the composited canvas as a Spout2 sender for OBS.
+    pub spout: bool,
 }
 
 impl Default for Saved {
@@ -39,6 +41,7 @@ impl Default for Saved {
             receive: true,
             face_follow: true,
             face_size: FaceSize::Medium,
+            spout: true,
         }
     }
 }
