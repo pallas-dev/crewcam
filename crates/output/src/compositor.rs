@@ -32,6 +32,7 @@ const SHADER: &str = r#"
 cbuffer Slot : register(b0) {
     float4 dst; // x0, y0, x1, y1 in clip space
     float4 src; // u0, v0, u1, v1
+    float4 params; // x: opacity
 };
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 VOut vs(uint id : SV_VertexID) {
@@ -53,7 +54,8 @@ float4 ps(VOut i) : SV_Target {
     float2 dx = ddx(i.uv) * 0.25;
     float2 dy = ddy(i.uv) * 0.25;
     float3 c = rgb(i.uv - dx - dy) + rgb(i.uv + dx - dy) + rgb(i.uv - dx + dy) + rgb(i.uv + dx + dy);
-    return float4(c * 0.25, 1);
+    // Straight (not premultiplied) alpha, as OBS blends by default.
+    return float4(c * 0.25, params.x);
 }
 "#;
 
@@ -212,6 +214,8 @@ pub struct Draw {
     pub dst: [f32; 4],
     /// Source crop, normalized: x, y, w, h.
     pub crop: [f32; 4],
+    /// 0 (invisible) to 1 (opaque).
+    pub opacity: f32,
     pub source: SourceTexture,
 }
 
@@ -219,6 +223,7 @@ pub struct Draw {
 struct SlotConstants {
     dst: [f32; 4],
     src: [f32; 4],
+    params: [f32; 4],
 }
 
 struct Target {
@@ -374,6 +379,7 @@ impl Compositor {
             ctx.PSSetShader(&self.ps, None);
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
 
             for d in draws {
                 let [x, y, w, h] = d.dst;
@@ -386,6 +392,7 @@ impl Compositor {
                         1.0 - (y + h) / fh * 2.0,
                     ],
                     src: [cx, cy, cx + cw, cy + ch],
+                    params: [d.opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
                 };
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 if ctx

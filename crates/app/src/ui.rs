@@ -7,18 +7,19 @@
 use crate::{
     assets::{Icon, LOGO, icon},
     editor::{Editor, IngestView, REFRESH_EVERY, SourceStatus},
-    ingest::{FaceState, IngestState},
+    ingest::{FaceState, IngestState, PersonState},
     state::FaceSize,
     theme::{Theme, ThemeMode, font, size},
 };
+use crewcam_face::SAME_PERSON;
 use crewcam_layout::{
     Aspect, LayoutKind, Orientation, compute,
     order::{self, DropAction, OfflinePolicy, SortMode},
 };
 use crewcam_output::{OutputState, SENDER_NAME};
 use gpui::{
-    AnyView, Context, Div, ElementId, Entity, FontWeight, ObjectFit, Pixels, Point, SharedString,
-    Stateful, Window, div, img, prelude::*, px, rgb, rgba, transparent_black,
+    AnyView, Context, Div, ElementId, Entity, FontWeight, MouseButton, ObjectFit, Pixels, Point,
+    SharedString, Stateful, Window, div, img, prelude::*, px, rgb, rgba, transparent_black,
 };
 
 /// Payload while dragging a row in the source list (reorders).
@@ -212,6 +213,62 @@ fn primary_button(
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
         .child(icon(leading, px(18.0), t.on_accent))
+        .child(label.into())
+}
+
+/// Light blue Toss "weak" button: a secondary action that should still stand
+/// out on a gray background.
+fn weak_button(
+    t: &Theme,
+    id: impl Into<ElementId>,
+    leading: Icon,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let hover = t.fill_hover;
+    let weak = t.accent_weak;
+    div()
+        .id(id)
+        .h(px(34.0))
+        .pl(px(10.0))
+        .pr(px(14.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .rounded(px(8.0))
+        .bg(rgb(weak))
+        .text_color(rgb(t.accent_weak_text))
+        .text_size(size::caption())
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover)))
+        .child(icon(leading, px(16.0), t.accent_weak_text))
+        .child(label.into())
+}
+
+/// Outlined neutral button, for the lesser choice next to a weak button.
+fn plain_button(
+    t: &Theme,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let hover = t.fill_hover;
+    div()
+        .id(id)
+        .h(px(34.0))
+        .px(px(14.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded(px(8.0))
+        .bg(rgb(t.elevated))
+        .border_1()
+        .border_color(rgb(t.border))
+        .text_color(rgb(t.text_sub))
+        .text_size(size::caption())
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover)))
         .child(label.into())
 }
 
@@ -447,11 +504,14 @@ fn describe_ingest(view: &IngestView) -> String {
                 Some(false) => " · CDN",
                 None => "",
             };
-            let face = match &view.stats.face {
-                FaceState::Found => "얼굴 추적 · ",
-                FaceState::NotFound => "얼굴 없음 · ",
-                FaceState::Unavailable(_) => "얼굴 감지 불가 · ",
-                FaceState::Off | FaceState::Starting => "",
+            let face = match (&view.stats.person, &view.stats.face) {
+                (_, FaceState::Off | FaceState::Starting) => String::new(),
+                (PersonState::Matched(s), _) => format!("인물 고정 {:.0}% · ", s * 100.0),
+                (PersonState::Searching, _) => "인물 찾는 중 · ".into(),
+                (PersonState::Unavailable(_), _) => "인물 인식 불가 · ".into(),
+                (PersonState::Auto, FaceState::Found) => "얼굴 추적 · ".into(),
+                (PersonState::Auto, FaceState::NotFound) => "얼굴 없음 · ".into(),
+                (PersonState::Auto, FaceState::Unavailable(_)) => "얼굴 감지 불가 · ".into(),
             };
             format!(
                 "{face}{:.0}fps · {:.1}Mbps{route}",
@@ -462,6 +522,9 @@ fn describe_ingest(view: &IngestView) -> String {
         IngestState::Ended => "영상 없음 · 다시 확인 예정".into(),
     }
 }
+
+/// Opacity steps offered for the output slots.
+const OPACITIES: [f32; 6] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
 /// Widths of the fixed side cards.
 const SOURCE_PANEL_W: f32 = 360.0;
@@ -514,6 +577,15 @@ impl Render for Editor {
                     .child(self.inspector(&t, cx)),
             )
             .child(self.status_bar(&t))
+            .relative()
+            .when(self.picker.is_some(), |d| {
+                d.child(self.picker_overlay(
+                    &t,
+                    f32::from(viewport.width),
+                    f32::from(viewport.height),
+                    cx,
+                ))
+            })
     }
 }
 
@@ -896,7 +968,8 @@ impl Editor {
                         d.border_1().border_color(rgba(slot_edge))
                     }
                 })
-                .when(!s.live, |d| d.opacity(0.5))
+                // Same opacity as the output; offline slots dimmed further.
+                .opacity(self.opacity * if s.live { 1.0 } else { 0.5 })
                 .cursor_grab()
                 .drag_over::<SlotDrag>(move |st, _, _, _| st.border_2().border_color(rgb(accent)))
                 .on_drag(drag, move |d: &SlotDrag, pos, _, cx| {
@@ -1277,6 +1350,27 @@ impl Editor {
                         },
                     ))),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(caption(t, "불투명도 (오버레이)"))
+                    .child(segmented(t).children(OPACITIES.into_iter().enumerate().map(
+                        |(i, o)| {
+                            segment(
+                                t,
+                                ("opacity", i),
+                                None,
+                                format!("{:.0}%", o * 100.0),
+                                (self.opacity - o).abs() < 0.01,
+                            )
+                            .flex_1()
+                            .px_0()
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_opacity(o, cx)))
+                        },
+                    ))),
+            )
             .child(divider(t))
             .child(
                 div()
@@ -1362,7 +1456,8 @@ impl Editor {
                             .child(caption(
                                 t,
                                 format!("크롭 출력 {:.0}×{:.0}px", r.w, r.h),
-                            )),
+                            ))
+                            .child(self.person_block(t, &id, cx)),
                         None => hint(t, "미리보기에서 슬롯을 클릭하세요"),
                     }),
             )
@@ -1441,10 +1536,257 @@ impl Editor {
                 d.child(hint(
                     t,
                     format!(
-                        "OBS에서 소스 추가 → Spout2 Capture → {name} 을 고르세요. 슬롯 밖은 투명이에요."
+                        "OBS에서 소스 추가 → Spout2 Capture → {name} 을 고르고, Composite mode를 Default로 바꿔야 투명·반투명이 적용돼요. (기본값 Opaque는 검은 배경이 돼요.)"
                     ),
                 ))
             })
+    }
+
+    /// Who this slot follows, with buttons to pick a person or go back to auto.
+    fn person_block(&self, t: &Theme, id: &str, cx: &mut Context<Self>) -> Div {
+        let picked = self.has_target(id);
+        let status = match (picked, self.person_state(id)) {
+            (false, _) => "자동: 가장 크게 보이는 얼굴".to_string(),
+            (true, Some(PersonState::Matched(s))) => {
+                format!("고른 인물 따라가는 중 · 일치 {:.0}%", s * 100.0)
+            }
+            (true, Some(PersonState::Searching)) => "고른 인물을 찾는 중".to_string(),
+            (true, Some(PersonState::Unavailable(e))) => format!("인물 인식 불가: {e}"),
+            (true, _) => "고른 인물 따라가기".to_string(),
+        };
+        let (pick_id, clear_id) = (id.to_string(), id.to_string());
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pt_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon(Icon::Users, px(16.0), t.text_sub))
+                    .child(
+                        div()
+                            .text_size(size::caption())
+                            .text_color(rgb(if picked {
+                                t.accent_weak_text
+                            } else {
+                                t.text_sub
+                            }))
+                            .child(status),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1p5()
+                    .child(
+                        weak_button(
+                            t,
+                            "pick-person",
+                            Icon::FaceScan,
+                            if picked {
+                                "다시 고르기"
+                            } else {
+                                "인물 고르기"
+                            },
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.open_picker(&pick_id, cx)),
+                        ),
+                    )
+                    .when(picked, |d| {
+                        d.child(plain_button(t, "auto-person", "자동으로").on_click(
+                            cx.listener(move |this, _, _, cx| this.clear_target(&clear_id, cx)),
+                        ))
+                    }),
+            )
+    }
+
+    /// Dialog over everything: a captured frame of the source with its faces
+    /// boxed; clicking one makes that person the one to follow.
+    fn picker_overlay(&self, t: &Theme, vw: f32, vh: f32, cx: &mut Context<Self>) -> Div {
+        let Some(picker) = &self.picker else {
+            return div();
+        };
+        let name = self
+            .sources
+            .iter()
+            .find(|s| s.id == picker.id)
+            .map_or(picker.id.clone(), |s| s.name.clone());
+        let picked = self.has_target(&picker.id);
+        // Frame size that fits the window with the dialog's chrome around it.
+        let max_w = (vw - 160.0).clamp(320.0, 960.0);
+        let max_h = (vh - 260.0).max(180.0);
+        let aspect = picker
+            .view
+            .as_ref()
+            .map_or(16.0 / 9.0, |v| v.width as f32 / v.height.max(1) as f32);
+        let fw = max_w.min(max_h * aspect);
+        let fh = fw / aspect;
+        let accent = t.accent;
+        // Only the best match is the one being followed.
+        let current_ix = picker.view.as_ref().and_then(|v| {
+            v.faces
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| f.similarity.filter(|&s| s >= SAME_PERSON).map(|s| (i, s)))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
+        });
+
+        let frame = div()
+            .relative()
+            .w(px(fw))
+            .h(px(fh))
+            .rounded(px(12.0))
+            .overflow_hidden()
+            .bg(rgb(t.fill))
+            .map(|d| match &picker.view {
+                None => d.flex().items_center().justify_center().child(caption(
+                    t,
+                    if picker.error.is_some() {
+                        ""
+                    } else {
+                        "방송 화면을 캡처하는 중…"
+                    },
+                )),
+                Some(view) => d
+                    .child(img(view.image.clone()).absolute().size_full())
+                    .children(view.faces.iter().enumerate().map(|(i, f)| {
+                        let usable = f.embedding.is_some();
+                        let current = current_ix == Some(i);
+                        let color = if current { t.accent } else { 0xFFFFFF };
+                        div()
+                            .id(("face", i))
+                            .absolute()
+                            .left(px(f.rect.x * fw))
+                            .top(px(f.rect.y * fh))
+                            .w(px(f.rect.w * fw))
+                            .h(px(f.rect.h * fh))
+                            .rounded(px(8.0))
+                            .border_2()
+                            .border_color(rgb(color))
+                            .when(!usable, |d| d.border_dashed().opacity(0.6))
+                            .when(usable, |d| {
+                                d.cursor_pointer()
+                                    .hover(move |s| {
+                                        s.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x33))
+                                    })
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| this.pick_face(i, cx)),
+                                    )
+                            })
+                            .tooltip(tip(if usable {
+                                "이 사람 따라가기"
+                            } else {
+                                "얼굴이 작거나 가려져서 알아볼 수 없어요"
+                            }))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(-2.0))
+                                    .top(px(-22.0))
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.0))
+                                    .bg(rgb(color))
+                                    .text_color(rgb(if current { t.on_accent } else { 0x191F28 }))
+                                    .text_size(size::tiny())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(if current {
+                                        format!("{} · 지금 인물", i + 1)
+                                    } else {
+                                        (i + 1).to_string()
+                                    }),
+                            )
+                    })),
+            });
+
+        let message: Option<(String, bool)> = match (&picker.error, &picker.view) {
+            (Some(e), _) => Some((e.to_string(), true)),
+            (None, Some(v)) if v.error.is_some() => Some((
+                format!(
+                    "인물 인식을 쓸 수 없어요: {}",
+                    v.error.clone().unwrap_or_default()
+                ),
+                true,
+            )),
+            (None, Some(v)) if v.faces.is_empty() => {
+                Some(("얼굴을 찾지 못했어요. 다시 캡처해 보세요.".into(), false))
+            }
+            _ => None,
+        };
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p_6()
+                    .rounded(px(16.0))
+                    .bg(rgb(t.surface))
+                    .shadow_2xl()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(Icon::Users, px(22.0), t.text))
+                            .child(
+                                div()
+                                    .text_size(size::title())
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("인물 고르기"),
+                            )
+                            .child(caption(t, name))
+                            .child(div().flex_1())
+                            .child(icon_button(t, "picker-close", Icon::Close, "닫기").on_click(
+                                cx.listener(|this, _, _, cx| this.close_picker(cx)),
+                            )),
+                    )
+                    .child(frame)
+                    .when_some(message, |d, (text, error)| {
+                        d.child(
+                            div()
+                                .text_size(size::caption())
+                                .text_color(rgb(if error { t.error } else { t.text_muted }))
+                                .child(text),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().child(hint(
+                                t,
+                                "따라갈 사람의 얼굴을 누르세요. 다음부터는 그 사람과 닮은 얼굴만 찾아서 따라가요.",
+                            )))
+                            .when(picked, |d| {
+                                let id = picker.id.clone();
+                                d.child(plain_button(t, "picker-auto", "자동으로 따라가기").on_click(
+                                    cx.listener(move |this, _, _, cx| this.clear_target(&id, cx)),
+                                ))
+                            })
+                            .child(
+                                weak_button(t, "picker-retake", Icon::Refresh, "다시 캡처")
+                                    .on_click(cx.listener(|this, _, _, cx| this.recapture(cx))),
+                            ),
+                    ),
+            )
     }
 
     fn status_bar(&self, t: &Theme) -> Div {

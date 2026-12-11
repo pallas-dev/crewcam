@@ -1,8 +1,10 @@
 //! Sends a test pattern through the real compositor + Spout sender.
 //!
 //! ```text
-//! cargo run -p crewcam-output --example spout_pattern -- [seconds]
+//! cargo run -p crewcam-output --example spout_pattern -- [seconds] [opacity]
 //! ```
+//!
+//! `SPOUT_NAME` overrides the sender name, so it can run next to the app.
 //!
 //! Two slots show a 4-colour NV12 frame (red, green, blue, white quadrants);
 //! the second slot crops only its top-left (red) quarter.
@@ -59,7 +61,8 @@ fn main() {
     };
 
     let gpu = Arc::new(GpuDevice::new().expect("gpu"));
-    let output = Output::start(gpu, SENDER_NAME);
+    let name = std::env::var("SPOUT_NAME").unwrap_or_else(|_| SENDER_NAME.to_string());
+    let output = Output::start(gpu, &name);
     output.set_layout(Layout {
         width: 1920,
         height: 1080,
@@ -79,6 +82,11 @@ fn main() {
                 h: 300.0,
             },
         ],
+        // Optional opacity (0..1) as the first argument after seconds.
+        opacity: std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.0),
     });
     output.set_enabled(true);
     let end = Instant::now() + Duration::from_secs(secs);

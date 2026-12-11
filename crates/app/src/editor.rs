@@ -2,12 +2,13 @@
 
 use crate::{
     assets::Icon,
-    ingest::{Ingest, IngestState, Stats},
+    ingest::{Ingest, IngestState, PersonState, SnapshotFace, Stats},
     state::{self, FaceSize, Saved},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
 };
 use crewcam_decode::PreviewFrame;
+use crewcam_face::Embedding;
 use crewcam_layout::{
     Aspect, LayoutKind, Orientation, Preset, SLOT_SIZE_RANGE,
     order::{self, DropAction, OfflinePolicy, SortMode, Source},
@@ -65,6 +66,23 @@ impl SourceStatus {
     }
 }
 
+/// The “pick a person” dialog for one source.
+pub struct Picker {
+    pub id: String,
+    /// The captured frame, once it arrives.
+    pub view: Option<PickerView>,
+    pub error: Option<SharedString>,
+}
+
+pub struct PickerView {
+    pub image: Arc<RenderImage>,
+    pub width: u32,
+    pub height: u32,
+    pub faces: Vec<SnapshotFace>,
+    /// Why faces could not be told apart, if so.
+    pub error: Option<String>,
+}
+
 pub struct Editor {
     pub sources: Vec<Source>,
     pub status: HashMap<String, SourceStatus>,
@@ -82,8 +100,13 @@ pub struct Editor {
     pub face_size: FaceSize,
     /// Spout2 output switched on.
     pub spout: bool,
+    /// Slot opacity in the output, 0..1.
+    pub opacity: f32,
     /// What the Spout2 output last reported; `None` without a GPU device.
     pub output_state: Option<OutputState>,
+    /// Picked person per source (face feature).
+    targets: HashMap<String, Vec<f32>>,
+    pub picker: Option<Picker>,
     pub previews: HashMap<String, Preview>,
     pub ingest_views: HashMap<String, IngestView>,
     ingest: Ingest,
@@ -136,7 +159,7 @@ impl Editor {
         // Live state is never trusted from disk; it is refreshed right away.
         sources.iter_mut().for_each(|s| s.live = false);
 
-        let editor = Self {
+        let mut editor = Self {
             sources,
             status,
             sort: saved.sort,
@@ -151,7 +174,10 @@ impl Editor {
             face_follow: saved.face_follow,
             face_size: saved.face_size,
             spout: saved.spout,
+            opacity: saved.opacity.clamp(0.1, 1.0),
             output_state: None,
+            targets: saved.targets,
+            picker: None,
             previews: HashMap::new(),
             ingest_views: HashMap::new(),
             ingest: Ingest::new(),
@@ -159,6 +185,11 @@ impl Editor {
             client: SoopClient::new(),
             _subscriptions: subscriptions,
         };
+        for (id, v) in &editor.targets {
+            editor
+                .ingest
+                .set_target(id, Embedding::normalized(v.clone()));
+        }
         editor.start_refresh_loop(cx);
         editor.start_preview_loop(cx);
         editor
@@ -195,6 +226,8 @@ impl Editor {
             face_follow: self.face_follow,
             face_size: self.face_size,
             spout: self.spout,
+            opacity: self.opacity,
+            targets: self.targets.clone(),
         };
         if let Err(e) = state::save(&saved) {
             eprintln!("crewcam: failed to save state: {e}");
@@ -269,8 +302,109 @@ impl Editor {
             width: w as u32,
             height: h as u32,
             slots,
+            opacity: self.opacity,
         });
         output.set_enabled(self.spout);
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        self.opacity = opacity.clamp(0.1, 1.0);
+        self.changed(cx);
+    }
+
+    // ---- picking a person ---------------------------------------------------
+
+    pub fn has_target(&self, id: &str) -> bool {
+        self.targets.contains_key(id)
+    }
+
+    /// Opens the picker for `id` and captures a frame to pick from.
+    pub fn open_picker(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.close_picker(cx);
+        let error = (!self.ingest.request_snapshot(id))
+            .then(|| SharedString::from("영상을 받는 중일 때만 고를 수 있어요."));
+        self.picker = Some(Picker {
+            id: id.to_string(),
+            view: None,
+            error,
+        });
+        cx.notify();
+    }
+
+    /// Captures a new frame in the open picker.
+    pub fn recapture(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.picker.as_ref().map(|p| p.id.clone()) {
+            self.open_picker(&id, cx);
+        }
+    }
+
+    pub fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.picker.take().and_then(|p| p.view) {
+            cx.drop_image(view.image, None);
+        }
+        cx.notify();
+    }
+
+    /// Follows face `ix` of the picker snapshot from now on.
+    pub fn pick_face(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(picker) = &self.picker else { return };
+        let Some(embedding) = picker
+            .view
+            .as_ref()
+            .and_then(|v| v.faces.get(ix))
+            .and_then(|f| f.embedding.clone())
+        else {
+            return;
+        };
+        let id = picker.id.clone();
+        self.targets.insert(id.clone(), embedding.0.clone());
+        self.ingest.set_target(&id, Some(embedding));
+        // Following a person needs face following.
+        self.face_follow = true;
+        self.close_picker(cx);
+        self.changed(cx);
+    }
+
+    /// Back to following whoever is biggest in `id`.
+    pub fn clear_target(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.targets.remove(id);
+        self.ingest.set_target(id, None);
+        self.close_picker(cx);
+        self.changed(cx);
+    }
+
+    /// Picks up the picker snapshot once the worker has made it.
+    fn poll_picker(&mut self) -> bool {
+        let Some(picker) = &mut self.picker else {
+            return false;
+        };
+        if picker.view.is_some() {
+            return false;
+        }
+        let Some(snapshot) = self
+            .ingest
+            .shared(&picker.id)
+            .and_then(|s| s.lock().ok()?.snapshot.take())
+        else {
+            return false;
+        };
+        let (width, height) = (snapshot.frame.width, snapshot.frame.height);
+        let Some(image) = render_image(snapshot.frame) else {
+            return false;
+        };
+        picker.view = Some(PickerView {
+            image,
+            width,
+            height,
+            faces: snapshot.faces,
+            error: snapshot.error,
+        });
+        true
+    }
+
+    /// How following the picked person of `id` is going.
+    pub fn person_state(&self, id: &str) -> Option<&PersonState> {
+        self.ingest_views.get(id).map(|v| &v.stats.person)
     }
 
     pub fn set_spout(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -307,7 +441,7 @@ impl Editor {
 
     /// Picks up new previews and stats from the workers.
     fn poll_ingest(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut dirty = false;
+        let mut dirty = self.poll_picker();
         let output_state = self.ingest.output().map(|o| o.state());
         if output_state != self.output_state {
             self.output_state = output_state;
@@ -415,6 +549,8 @@ impl Editor {
     pub fn remove_source(&mut self, id: &str, cx: &mut Context<Self>) {
         self.sources.retain(|s| s.id != id);
         self.status.remove(id);
+        self.targets.remove(id);
+        self.ingest.set_target(id, None);
         if self.selected.as_deref() == Some(id) {
             self.selected = None;
         }

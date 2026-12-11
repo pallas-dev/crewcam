@@ -11,7 +11,9 @@ use crewcam_decode::{
     Decoder, GpuDevice, GpuFrame, Nv12, PixelRect, PreviewFrame, nv12_crop_to_bgra,
     nv12_to_bgra_scaled,
 };
-use crewcam_face::{DETECT_WIDTH, FaceDetector, Framing, Image, Rect, Tracker};
+use crewcam_face::{
+    DETECT_WIDTH, Embedder, Embedding, FaceDetector, Framing, Image, Rect, SAME_PERSON, Tracker,
+};
 use crewcam_output::{Output, SENDER_NAME};
 use crewcam_source_soop::{
     SoopClient,
@@ -76,6 +78,8 @@ pub struct Stats {
     pub face: FaceState,
     /// Detector in use, e.g. "YuNet (WinML)".
     pub detector: Option<&'static str>,
+    /// Following a picked person.
+    pub person: PersonState,
 }
 
 impl Default for Stats {
@@ -88,6 +92,7 @@ impl Default for Stats {
             resolution: None,
             face: FaceState::Off,
             detector: None,
+            person: PersonState::Auto,
         }
     }
 }
@@ -100,6 +105,9 @@ pub struct Shared {
     pub frame: Option<PreviewFrame>,
     /// Bumped for every new `frame`.
     pub frame_seq: u64,
+    /// Latest picker snapshot, when one was asked for.
+    pub snapshot: Option<Snapshot>,
+    pub snapshot_seq: u64,
 }
 
 impl Default for Shared {
@@ -109,6 +117,8 @@ impl Default for Shared {
             stats: Stats::default(),
             frame: None,
             frame_seq: 0,
+            snapshot: None,
+            snapshot_seq: 0,
         }
     }
 }
@@ -159,6 +169,7 @@ impl Settings {
 struct Worker {
     stop: Arc<AtomicBool>,
     shared: SharedHandle,
+    person: Arc<PersonCtl>,
 }
 
 /// The set of running workers, plus the GPU device they decode on and the
@@ -170,6 +181,8 @@ pub struct Ingest {
     pub settings: Arc<Settings>,
     gpu: Option<Arc<GpuDevice>>,
     output: Option<Arc<Output>>,
+    /// Picked person per source, kept across worker restarts.
+    targets: HashMap<String, Embedding>,
 }
 
 impl Drop for Ingest {
@@ -200,7 +213,35 @@ impl Ingest {
             settings: Arc::default(),
             gpu,
             output,
+            targets: HashMap::new(),
         }
+    }
+
+    /// Follows the person with this face feature in `id` (or, with `None`,
+    /// whoever is biggest).
+    pub fn set_target(&mut self, id: &str, target: Option<Embedding>) {
+        match &target {
+            Some(t) => self.targets.insert(id.to_string(), t.clone()),
+            None => self.targets.remove(id),
+        };
+        if let Some(w) = self.workers.get(id)
+            && let Ok(mut t) = w.person.target.lock()
+        {
+            *t = target;
+        }
+    }
+
+    /// Asks the worker of `id` for a picker snapshot (arrives in its `Shared`).
+    /// Returns false if `id` is not being received.
+    pub fn request_snapshot(&self, id: &str) -> bool {
+        let Some(w) = self.workers.get(id) else {
+            return false;
+        };
+        if let Ok(mut s) = w.shared.lock() {
+            s.snapshot = None;
+        }
+        w.person.want_snapshot.store(true, Ordering::Relaxed);
+        true
     }
 
     /// The Spout2 output, if the GPU device could be created.
@@ -228,9 +269,14 @@ impl Ingest {
             if self.workers.contains_key(id) {
                 continue;
             }
+            let person = PersonCtl {
+                target: Mutex::new(self.targets.get(id).cloned()),
+                want_snapshot: AtomicBool::new(false),
+            };
             let worker = Worker {
                 stop: Arc::new(AtomicBool::new(false)),
                 shared: Arc::new(Mutex::new(Shared::default())),
+                person: Arc::new(person),
             };
             let ctx = WorkerCtx {
                 id: id.clone(),
@@ -240,6 +286,7 @@ impl Ingest {
                 settings: self.settings.clone(),
                 gpu: self.gpu.clone(),
                 output: self.output.clone(),
+                person: worker.person.clone(),
             };
             let spawned = thread::Builder::new()
                 .name(format!("ingest-{id}"))
@@ -248,6 +295,10 @@ impl Ingest {
                 self.workers.insert(id.clone(), worker);
             }
         }
+    }
+
+    pub fn shared(&self, id: &str) -> Option<&SharedHandle> {
+        self.workers.get(id).map(|w| &w.shared)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &SharedHandle)> {
@@ -263,6 +314,7 @@ struct WorkerCtx {
     settings: Arc<Settings>,
     gpu: Option<Arc<GpuDevice>>,
     output: Option<Arc<Output>>,
+    person: Arc<PersonCtl>,
 }
 
 impl WorkerCtx {
@@ -287,13 +339,88 @@ fn nap(stop: &AtomicBool, d: Duration) {
 
 // ---- face detection thread ------------------------------------------------
 
-/// A detection request: small frame + its time (seconds since worker start).
-type DetectJob = (Image, f64);
-/// Latest detection result: faces + time of the frame they came from.
+/// Width of the frame copy identity features and picker snapshots use:
+/// small webcam faces need more pixels than detection does.
+const EMBED_WIDTH: u32 = 1280;
+/// How often faces are identified while a person is picked.
+const IDENTIFY_INTERVAL: Duration = Duration::from_millis(1000);
+/// At most this many faces (largest first) are identified per frame.
+const MAX_IDENTIFY: usize = 4;
+/// A picker snapshot identifies up to this many, so everyone visible can be picked.
+const MAX_PICKABLE: usize = 12;
+/// Another face must be this much more alike to take over from the one being followed.
+const SWITCH_MARGIN: f32 = 0.1;
+
+/// A detection request.
+struct DetectJob {
+    /// `DETECT_WIDTH` copy of the frame, for finding faces.
+    small: Image,
+    /// `EMBED_WIDTH` copy, when faces should be identified this time.
+    big: Option<Image>,
+    /// Frame time (seconds since the worker started).
+    t: f64,
+    /// Publish a picker snapshot of this frame.
+    snapshot: bool,
+}
+
+/// Latest detection result: faces to follow + time of the frame they came from.
 type DetectResult = Arc<Mutex<Option<(Vec<Rect>, f64)>>>;
 
+/// Who to follow in one source, set from the editor.
+#[derive(Default)]
+pub struct PersonCtl {
+    /// Feature of the picked person; `None` follows whoever is biggest.
+    target: Mutex<Option<Embedding>>,
+    /// The editor wants a snapshot to pick from.
+    want_snapshot: AtomicBool,
+}
+
+impl PersonCtl {
+    fn target(&self) -> Option<Embedding> {
+        self.target.lock().ok().and_then(|t| t.clone())
+    }
+
+    fn has_target(&self) -> bool {
+        self.target.lock().is_ok_and(|t| t.is_some())
+    }
+}
+
+/// Following status of a picked person.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum PersonState {
+    /// Nobody picked: follows the biggest face.
+    #[default]
+    Auto,
+    /// The picked person is in view; how alike (0..1).
+    Matched(f32),
+    /// The picked person is not in view.
+    Searching,
+    /// Face recognition could not start.
+    Unavailable(String),
+}
+
+/// One face in a picker snapshot.
+#[derive(Debug, Clone)]
+pub struct SnapshotFace {
+    /// Normalized position in the snapshot frame.
+    pub rect: Rect,
+    /// `None` if this face could not be identified (e.g. too small).
+    pub embedding: Option<Embedding>,
+    /// Likeness to the currently picked person.
+    pub similarity: Option<f32>,
+}
+
+/// A full frame with its faces, for picking whom to follow.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub frame: PreviewFrame,
+    pub faces: Vec<SnapshotFace>,
+    /// Why faces could not be identified, if so.
+    pub error: Option<String>,
+}
+
 /// Detection runs on its own thread so a slow detection never holds up
-/// decoding. It is started lazily the first time face following is on.
+/// decoding. It is started lazily the first time it is needed.
 struct FaceWorker {
     jobs: SyncSender<DetectJob>,
     result: DetectResult,
@@ -302,15 +429,16 @@ struct FaceWorker {
 }
 
 impl FaceWorker {
-    fn start(id: &str) -> Option<Self> {
+    fn start(ctx: &WorkerCtx) -> Option<Self> {
         // Capacity 1: while one detection runs, newer frames are skipped.
         let (jobs, rx) = mpsc::sync_channel::<DetectJob>(1);
         let result: DetectResult = Arc::default();
         let status = Arc::new(Mutex::new(None));
         let (r, s) = (result.clone(), status.clone());
+        let (person, shared) = (ctx.person.clone(), ctx.shared.clone());
         thread::Builder::new()
-            .name(format!("face-{id}"))
-            .spawn(move || detect_loop(rx, r, s))
+            .name(format!("face-{}", ctx.id))
+            .spawn(move || detect_loop(rx, r, s, person, shared))
             .ok()?;
         Some(Self {
             jobs,
@@ -320,10 +448,41 @@ impl FaceWorker {
     }
 }
 
+/// Face recognition, loaded the first time it is needed.
+enum Recognizer {
+    NotLoaded,
+    Ready(Embedder),
+    Failed(String),
+}
+
+impl Recognizer {
+    fn get(&mut self) -> Result<&mut Embedder, String> {
+        if matches!(self, Recognizer::NotLoaded) {
+            *self = match Embedder::new() {
+                Ok(e) => Recognizer::Ready(e),
+                Err(e) => Recognizer::Failed(e.to_string()),
+            };
+        }
+        match self {
+            Recognizer::Ready(e) => Ok(e),
+            Recognizer::Failed(e) => Err(e.clone()),
+            Recognizer::NotLoaded => unreachable!(),
+        }
+    }
+}
+
+fn set_person(shared: &SharedHandle, state: PersonState) {
+    if let Ok(mut s) = shared.lock() {
+        s.stats.person = state;
+    }
+}
+
 fn detect_loop(
     jobs: Receiver<DetectJob>,
     result: DetectResult,
     status: Arc<Mutex<Option<Result<&'static str, String>>>>,
+    person: Arc<PersonCtl>,
+    shared: SharedHandle,
 ) {
     let mut detector = match FaceDetector::new() {
         Ok(d) => {
@@ -335,14 +494,170 @@ fn detect_loop(
             return;
         }
     };
+    let mut recognizer = Recognizer::NotLoaded;
+    // Where the picked person was last seen, to follow them between identifications.
+    let mut locked: Option<Rect> = None;
+    // Identification rounds so far, to rotate through crowds.
+    let mut round = 0usize;
+
     // Ends when the worker drops its sender.
-    for (image, t) in jobs {
-        if let Ok(faces) = detector.detect(&image)
-            && let Ok(mut r) = result.lock()
+    for job in jobs {
+        let Ok(faces) = detector.detect_faces(&job.small) else {
+            continue;
+        };
+        let target = person.target();
+
+        // Identify faces when the frame comes with a big copy.
+        let identified: Option<Result<Vec<Option<Embedding>>, String>> =
+            job.big.as_ref().map(|big| {
+                let embedder = recognizer.get()?;
+                let rects: Vec<Rect> = faces.iter().map(|f| f.rect).collect();
+                let chosen = to_identify(&rects, locked, job.snapshot, round);
+                if !job.snapshot {
+                    round += 1;
+                }
+                Ok(faces
+                    .iter()
+                    .zip(chosen)
+                    .map(|(f, on)| on.then(|| embedder.embed(big, f).ok().flatten()).flatten())
+                    .collect())
+            });
+
+        if job.snapshot
+            && let Some(big) = &job.big
         {
-            *r = Some((faces, t));
+            let (embeddings, error) = match &identified {
+                Some(Ok(e)) => (e.clone(), None),
+                Some(Err(e)) => (vec![None; faces.len()], Some(e.clone())),
+                None => (vec![None; faces.len()], None),
+            };
+            let snapshot = Snapshot {
+                frame: PreviewFrame {
+                    width: big.width,
+                    height: big.height,
+                    bgra: big.bgra.clone(),
+                    pts: 0,
+                },
+                faces: faces
+                    .iter()
+                    .zip(embeddings)
+                    .map(|(f, embedding)| SnapshotFace {
+                        rect: f.rect,
+                        similarity: target
+                            .as_ref()
+                            .zip(embedding.as_ref())
+                            .map(|(t, e)| t.similarity(e)),
+                        embedding,
+                    })
+                    .collect(),
+                error,
+            };
+            if let Ok(mut s) = shared.lock() {
+                s.snapshot = Some(snapshot);
+                s.snapshot_seq += 1;
+            }
+        }
+
+        let follow: Vec<Rect> = match &target {
+            None => {
+                locked = None;
+                set_person(&shared, PersonState::Auto);
+                faces.iter().map(|f| f.rect).collect()
+            }
+            Some(target) => match identified {
+                Some(Err(e)) => {
+                    set_person(&shared, PersonState::Unavailable(e));
+                    Vec::new()
+                }
+                // Identification round: follow the most alike face, if alike enough.
+                Some(Ok(embeddings)) => {
+                    let alike: Vec<(Rect, f32)> = faces
+                        .iter()
+                        .zip(&embeddings)
+                        .filter_map(|(f, e)| Some((f.rect, target.similarity(e.as_ref()?))))
+                        .filter(|(_, sim)| *sim >= SAME_PERSON)
+                        .collect();
+                    let best = alike.iter().copied().max_by(|a, b| a.1.total_cmp(&b.1));
+                    // Two look-alikes near the threshold would make the slot
+                    // flip between them; stay put unless the other is clearly closer.
+                    let stay = locked.and_then(|l| {
+                        let r = nearest(l, alike.iter().map(|a| a.0))?;
+                        alike.iter().copied().find(|a| a.0 == r)
+                    });
+                    let best = match (stay, best) {
+                        (Some(s), Some(b)) if b.1 - s.1 < SWITCH_MARGIN => Some(s),
+                        (_, b) => b,
+                    };
+                    locked = best.map(|(r, _)| r);
+                    match best {
+                        Some((rect, sim)) => {
+                            set_person(&shared, PersonState::Matched(sim));
+                            vec![rect]
+                        }
+                        None => {
+                            set_person(&shared, PersonState::Searching);
+                            Vec::new()
+                        }
+                    }
+                }
+                // Between identifications: stay on the face nearest to where
+                // the person was.
+                None => {
+                    let next = locked.and_then(|l| nearest(l, faces.iter().map(|f| f.rect)));
+                    locked = next;
+                    next.into_iter().collect()
+                }
+            },
+        };
+        if let Ok(mut r) = result.lock() {
+            *r = Some((follow, job.t));
         }
     }
+}
+
+/// Which of `rects` (largest first) to identify this time. A snapshot takes all
+/// it can, so anyone can be picked. Otherwise the face where the person was
+/// last seen goes first and the rest take turns, so a small face in a crowd
+/// still gets checked within a few rounds.
+fn to_identify(rects: &[Rect], locked: Option<Rect>, snapshot: bool, round: usize) -> Vec<bool> {
+    let n = rects.len();
+    if snapshot {
+        return (0..n).map(|i| i < MAX_PICKABLE).collect();
+    }
+    let mut chosen = vec![false; n];
+    let mut budget = MAX_IDENTIFY.min(n);
+    if let Some(i) = locked
+        .and_then(|l| nearest(l, rects.iter().copied()))
+        .and_then(|r| rects.iter().position(|x| *x == r))
+    {
+        chosen[i] = true;
+        budget -= 1;
+    }
+    let start = if n == 0 { 0 } else { round * MAX_IDENTIFY % n };
+    for i in (0..n).map(|k| (start + k) % n) {
+        if budget == 0 {
+            break;
+        }
+        if !chosen[i] {
+            chosen[i] = true;
+            budget -= 1;
+        }
+    }
+    chosen
+}
+
+/// The face in `rects` nearest to `last`, if it is within about one face
+/// height of it (the same person moving, not someone else).
+fn nearest(last: Rect, rects: impl Iterator<Item = Rect>) -> Option<Rect> {
+    let (lx, ly) = last.center();
+    rects
+        .map(|r| {
+            let (x, y) = r.center();
+            (r, ((x - lx).powi(2) + (y - ly).powi(2)).sqrt())
+        })
+        .filter(|(_, d)| *d <= last.h.max(0.02))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(r, _)| r)
 }
 
 // ---- worker -----------------------------------------------------------------
@@ -394,6 +709,8 @@ struct Follow {
     /// Time of the last detection fed to the tracker.
     fed: f64,
     last_sent: Option<Instant>,
+    /// When faces were last identified (picked person only).
+    last_identify: Option<Instant>,
     /// Crop of the latest decoded frame, normalized.
     crop: Rect,
 }
@@ -405,6 +722,7 @@ impl Default for Follow {
             center: Tracker::default(),
             fed: f64::NEG_INFINITY,
             last_sent: None,
+            last_identify: None,
             crop: Rect::FULL,
         }
     }
@@ -490,8 +808,10 @@ fn session(
                     if !started {
                         continue;
                     }
-                    if ctx.settings.face_follow() && face.is_none() {
-                        *face = FaceWorker::start(&ctx.id);
+                    let face_needed = ctx.settings.face_follow()
+                        || ctx.person.want_snapshot.load(Ordering::Relaxed);
+                    if face_needed && face.is_none() {
+                        *face = FaceWorker::start(ctx);
                     }
                     let face = face.as_ref();
                     let output = ctx.output.as_deref().filter(|o| o.wants(&ctx.id));
@@ -628,23 +948,46 @@ fn update_crop(
 
 /// Hands a small copy of the frame to the detector a few times a second.
 fn send_detection(ctx: &WorkerCtx, fw: &FaceWorker, follow: &mut Follow, frame: &Nv12<'_>, t: f64) {
-    if !ctx.settings.face_follow()
-        || follow
+    let snapshot = ctx.person.want_snapshot.load(Ordering::Relaxed);
+    let due = ctx.settings.face_follow()
+        && follow
             .last_sent
-            .is_some_and(|s| s.elapsed() < DETECT_INTERVAL)
-    {
+            .is_none_or(|s| s.elapsed() >= DETECT_INTERVAL);
+    if !snapshot && !due {
         return;
     }
-    let (width, height, bgra) = nv12_to_bgra_scaled(frame, DETECT_WIDTH);
-    match fw.jobs.try_send((
+    let identify = snapshot
+        || (ctx.person.has_target()
+            && follow
+                .last_identify
+                .is_none_or(|s| s.elapsed() >= IDENTIFY_INTERVAL));
+    let image = |w| {
+        let (width, height, bgra) = nv12_to_bgra_scaled(frame, w);
         Image {
             width,
             height,
             bgra,
-        },
+        }
+    };
+    let job = DetectJob {
+        small: image(DETECT_WIDTH),
+        big: identify.then(|| image(EMBED_WIDTH)),
         t,
-    )) {
-        Ok(()) | Err(TrySendError::Full(_)) => follow.last_sent = Some(Instant::now()),
+        snapshot,
+    };
+    let now = Some(Instant::now());
+    match fw.jobs.try_send(job) {
+        Ok(()) => {
+            follow.last_sent = now;
+            if identify {
+                follow.last_identify = now;
+            }
+            if snapshot {
+                ctx.person.want_snapshot.store(false, Ordering::Relaxed);
+            }
+        }
+        // Busy: skip this frame (a wanted snapshot is retried with the next one).
+        Err(TrySendError::Full(_)) => follow.last_sent = now,
         Err(TrySendError::Disconnected(_)) => {}
     }
 }
@@ -677,5 +1020,52 @@ fn make_preview(ctx: &WorkerCtx, crop: Rect, frame: &Nv12<'_>, pts: u64) -> Prev
         height,
         bgra: nv12_crop_to_bgra(frame, rect, width, height),
         pts,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face(x: f32) -> Rect {
+        Rect {
+            x,
+            y: 0.4,
+            w: 0.05,
+            h: 0.08,
+        }
+    }
+
+    fn picked(chosen: &[bool]) -> Vec<usize> {
+        (0..chosen.len()).filter(|&i| chosen[i]).collect()
+    }
+
+    #[test]
+    fn crowds_take_turns() {
+        let rects: Vec<Rect> = (0..6).map(|i| face(i as f32 * 0.15)).collect();
+        assert_eq!(picked(&to_identify(&rects, None, false, 0)), [0, 1, 2, 3]);
+        assert_eq!(picked(&to_identify(&rects, None, false, 1)), [0, 1, 4, 5]);
+        assert_eq!(
+            picked(&to_identify(&rects, None, true, 0)),
+            [0, 1, 2, 3, 4, 5]
+        );
+    }
+
+    #[test]
+    fn the_followed_face_is_always_identified() {
+        let rects: Vec<Rect> = (0..6).map(|i| face(i as f32 * 0.15)).collect();
+        let near_five = face(0.76);
+        for round in 0..4 {
+            let chosen = to_identify(&rects, Some(near_five), false, round);
+            assert!(chosen[5], "round {round}");
+            assert_eq!(chosen.iter().filter(|&&c| c).count(), MAX_IDENTIFY);
+        }
+    }
+
+    #[test]
+    fn nearest_ignores_faces_far_away() {
+        let rects = [face(0.1), face(0.5)];
+        assert_eq!(nearest(face(0.52), rects.into_iter()), Some(face(0.5)));
+        assert_eq!(nearest(face(0.3), rects.into_iter()), None);
     }
 }

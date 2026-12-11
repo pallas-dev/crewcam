@@ -40,6 +40,8 @@ pub struct Layout {
     pub width: u32,
     pub height: u32,
     pub slots: Vec<Slot>,
+    /// Slot opacity, 0..1 (the canvas around slots is always transparent).
+    pub opacity: f32,
 }
 
 impl Default for Layout {
@@ -48,6 +50,7 @@ impl Default for Layout {
             width: 1920,
             height: 1080,
             slots: Vec::new(),
+            opacity: 1.0,
         }
     }
 }
@@ -306,6 +309,7 @@ fn render_loop(inner: Arc<Inner>) {
                         Some(Draw {
                             dst: [slot.x, slot.y, slot.w, slot.h],
                             crop: feed.crop,
+                            opacity: layout.opacity,
                             source: feed.texture.clone()?,
                         })
                     })

@@ -6,7 +6,7 @@ use crewcam_layout::{
     order::{OfflinePolicy, SortMode, Source},
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::PathBuf};
+use std::{collections::HashMap, fs, io, path::PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +25,10 @@ pub struct Saved {
     pub face_size: FaceSize,
     /// Publish the composited canvas as a Spout2 sender for OBS.
     pub spout: bool,
+    /// Opacity of the slots in the output (0..1); the rest is transparent.
+    pub opacity: f32,
+    /// Picked person per source: their face feature (SFace, 128 numbers).
+    pub targets: HashMap<String, Vec<f32>>,
 }
 
 impl Default for Saved {
@@ -42,6 +46,8 @@ impl Default for Saved {
             face_follow: true,
             face_size: FaceSize::Medium,
             spout: true,
+            opacity: 0.8,
+            targets: HashMap::new(),
         }
     }
 }
