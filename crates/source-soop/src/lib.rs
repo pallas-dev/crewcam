@@ -1,9 +1,17 @@
 //! SOOP integration for crewcam.
 //!
-//! For now this only turns whatever the user pastes (a station URL, a player
-//! URL or a bare id) into a [`StationRef`]. Live-status lookup and Grid ingest
-//! land here in Phase 0.
+//! - [`parse_station`] turns whatever the user pastes (a station URL, a player
+//!   URL or a bare id) into a [`StationRef`].
+//! - [`SoopClient`] looks up live status and nicknames.
+//!
+//! Grid ingest lands here in Phase 0.
 
+mod api;
+
+pub use api::{
+    Broadcast, LiveInfo, LiveProbe, LookupError, SoopClient, StationStatus, ViewPreset, parse_live,
+    parse_station as parse_station_response,
+};
 use thiserror::Error;
 
 /// Hosts whose URLs carry a station id. Legacy AfreecaTV hosts are accepted

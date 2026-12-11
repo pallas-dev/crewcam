@@ -7,4 +7,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+serde_json.workspace = true
 thiserror.workspace = true
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "gzip"] }
