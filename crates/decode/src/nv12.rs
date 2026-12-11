@@ -28,13 +28,45 @@ fn yuv_to_bgra(y: i32, u: i32, v: i32) -> [u8; 4] {
     ]
 }
 
-/// Converts `src` to BGRA at `out_width` wide (height keeps the aspect ratio).
-/// Each output pixel averages a 2×2 grid of source samples spread over its
-/// footprint, which keeps text and edges from shimmering at 3–4× reduction.
-pub fn nv12_to_bgra_scaled(src: &Nv12<'_>, out_width: u32) -> (u32, u32, Vec<u8>) {
-    let (sw, sh) = (src.width.max(1) as usize, src.height.max(1) as usize);
-    let ow = (out_width as usize).clamp(1, sw);
-    let oh = ((sh * ow + sw / 2) / sw).max(1);
+/// A region of a frame in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl PixelRect {
+    /// The region clipped to a `width`×`height` frame (at least 1×1).
+    pub fn clamp_to(self, width: u32, height: u32) -> PixelRect {
+        let x = self.x.min(width.saturating_sub(1));
+        let y = self.y.min(height.saturating_sub(1));
+        PixelRect {
+            x,
+            y,
+            w: self.w.clamp(1, width - x),
+            h: self.h.clamp(1, height - y),
+        }
+    }
+}
+
+/// Source footprint `[start, end)` of output cell `i` of `n` over `len`
+/// source samples starting at `offset`, and two sample points inside it.
+#[inline]
+fn taps(i: usize, n: usize, offset: usize, len: usize, limit: usize) -> (usize, usize) {
+    let a = offset + i * len / n;
+    let b = (offset + (i + 1) * len / n).max(a + 1);
+    (a + (b - a) / 4, (a + (b - a) * 3 / 4).min(limit - 1))
+}
+
+/// Converts the `crop` region of `src` to `out_w`×`out_h` BGRA. Each output
+/// pixel averages a 2×2 grid of source samples spread over its footprint,
+/// which keeps text and edges from shimmering at 3–4× reduction.
+pub fn nv12_crop_to_bgra(src: &Nv12<'_>, crop: PixelRect, out_w: u32, out_h: u32) -> Vec<u8> {
+    let (sw, sh) = (src.width.max(1), src.height.max(1));
+    let crop = crop.clamp_to(sw, sh);
+    let (ow, oh) = (out_w.max(1) as usize, out_h.max(1) as usize);
     let mut out = vec![0u8; ow * oh * 4];
     let (y_plane, uv_plane) = src.data.split_at(src.uv_offset.min(src.data.len()));
     let pitch = src.pitch;
@@ -46,22 +78,40 @@ pub fn nv12_to_bgra_scaled(src: &Nv12<'_>, out_width: u32) -> (u32, u32, Vec<u8>
             uv_plane.get(i + 1).copied().unwrap_or(128) as i32,
         )
     };
+    let (cx, cy, cw, ch) = (
+        crop.x as usize,
+        crop.y as usize,
+        crop.w as usize,
+        crop.h as usize,
+    );
+    let xs: Vec<(usize, usize)> = (0..ow)
+        .map(|ox| taps(ox, ow, cx, cw, sw as usize))
+        .collect();
     for oy in 0..oh {
-        // Footprint of this output row in source rows: [y0, y1).
-        let y0 = oy * sh / oh;
-        let y1 = ((oy + 1) * sh / oh).max(y0 + 1);
-        let (ya, yb) = (y0 + (y1 - y0) / 4, (y0 + (y1 - y0) * 3 / 4).min(sh - 1));
+        let (ya, yb) = taps(oy, oh, cy, ch, sh as usize);
         let row = &mut out[oy * ow * 4..(oy + 1) * ow * 4];
-        for ox in 0..ow {
-            let x0 = ox * sw / ow;
-            let x1 = ((ox + 1) * sw / ow).max(x0 + 1);
-            let (xa, xb) = (x0 + (x1 - x0) / 4, (x0 + (x1 - x0) * 3 / 4).min(sw - 1));
+        for (ox, &(xa, xb)) in xs.iter().enumerate() {
             let yv = (y_at(xa, ya) + y_at(xb, ya) + y_at(xa, yb) + y_at(xb, yb) + 2) / 4;
             let (u, v) = uv_at((xa + xb) / 2, (ya + yb) / 2);
             row[ox * 4..ox * 4 + 4].copy_from_slice(&yuv_to_bgra(yv, u, v));
         }
     }
-    (ow as u32, oh as u32, out)
+    out
+}
+
+/// Converts `src` to BGRA at `out_width` wide (height keeps the aspect ratio).
+/// Never upscales.
+pub fn nv12_to_bgra_scaled(src: &Nv12<'_>, out_width: u32) -> (u32, u32, Vec<u8>) {
+    let (sw, sh) = (src.width.max(1), src.height.max(1));
+    let ow = out_width.clamp(1, sw);
+    let oh = ((sh * ow + sw / 2) / sw).max(1);
+    let full = PixelRect {
+        x: 0,
+        y: 0,
+        w: sw,
+        h: sh,
+    };
+    (ow, oh, nv12_crop_to_bgra(src, full, ow, oh))
 }
 
 #[cfg(test)]
@@ -115,5 +165,52 @@ mod tests {
         };
         let (ow, oh, _) = nv12_to_bgra_scaled(&src, 100);
         assert_eq!((ow, oh), (8, 8));
+    }
+
+    /// Left half black, right half white (8×4, pitch 8).
+    fn halves() -> Vec<u8> {
+        let mut d = Vec::new();
+        for _ in 0..4 {
+            d.extend([16u8; 4]);
+            d.extend([235u8; 4]);
+        }
+        d.extend([128u8; 16]); // neutral chroma
+        d
+    }
+
+    #[test]
+    fn crops_the_requested_region() {
+        let data = halves();
+        let src = Nv12 {
+            data: &data,
+            pitch: 8,
+            width: 8,
+            height: 4,
+            uv_offset: 32,
+        };
+        let right = PixelRect {
+            x: 4,
+            y: 0,
+            w: 4,
+            h: 4,
+        };
+        let px = nv12_crop_to_bgra(&src, right, 2, 2);
+        assert!(px.chunks(4).all(|p| p == [255, 255, 255, 255]));
+        let left = PixelRect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4,
+        };
+        let px = nv12_crop_to_bgra(&src, left, 4, 4);
+        assert!(px.chunks(4).all(|p| p == [0, 0, 0, 255]));
+        // Out-of-frame crops are clipped, not a panic.
+        let off = PixelRect {
+            x: 100,
+            y: 100,
+            w: 50,
+            h: 50,
+        };
+        assert_eq!(nv12_crop_to_bgra(&src, off, 3, 3).len(), 3 * 3 * 4);
     }
 }

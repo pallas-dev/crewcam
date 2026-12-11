@@ -10,7 +10,7 @@
 mod mf;
 mod nv12;
 
-pub use nv12::{Nv12, nv12_to_bgra_scaled};
+pub use nv12::{Nv12, PixelRect, nv12_crop_to_bgra, nv12_to_bgra_scaled};
 use thiserror::Error;
 
 /// A decoded frame, shrunk for display. Pixels are BGRA, rows tightly packed.
@@ -80,6 +80,38 @@ impl Decoder {
         #[cfg(not(windows))]
         {
             false
+        }
+    }
+
+    /// Like [`push`](Self::push), but hands the wanted decoded frame (NV12,
+    /// full resolution, CPU memory) to `sink` instead of converting it, so
+    /// the caller can crop or analyse it. Returns whether `sink` ran.
+    pub fn push_with(
+        &mut self,
+        access_unit: &[u8],
+        pts: u64,
+        want_frame: bool,
+        sink: &mut dyn FnMut(Nv12<'_>, u64),
+    ) -> Result<bool, DecodeError> {
+        self.want_preview |= want_frame;
+        #[cfg(windows)]
+        {
+            let mut ran = false;
+            self.inner.push(
+                access_unit,
+                pts,
+                &mut self.want_preview,
+                &mut |frame: Nv12<'_>, pts| {
+                    ran = true;
+                    sink(frame, pts);
+                },
+            )?;
+            Ok(ran)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (access_unit, pts, sink);
+            Err(DecodeError::Unsupported)
         }
     }
 

@@ -2,7 +2,7 @@
 
 use crate::{
     ingest::{Ingest, IngestState, Stats},
-    state::{self, Saved},
+    state::{self, FaceSize, Saved},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
 };
@@ -76,6 +76,8 @@ pub struct Editor {
     pub input_error: Option<SharedString>,
     /// Receive video for live sources.
     pub receive: bool,
+    pub face_follow: bool,
+    pub face_size: FaceSize,
     pub previews: HashMap<String, Preview>,
     pub ingest_views: HashMap<String, IngestView>,
     ingest: Ingest,
@@ -133,6 +135,8 @@ impl Editor {
             input,
             input_error: None,
             receive: saved.receive,
+            face_follow: saved.face_follow,
+            face_size: saved.face_size,
             previews: HashMap::new(),
             ingest_views: HashMap::new(),
             ingest: Ingest::default(),
@@ -173,6 +177,8 @@ impl Editor {
             theme: self.theme_mode,
             next_seq: self.next_seq,
             receive: self.receive,
+            face_follow: self.face_follow,
+            face_size: self.face_size,
         };
         if let Err(e) = state::save(&saved) {
             eprintln!("crewcam: failed to save state: {e}");
@@ -190,6 +196,12 @@ impl Editor {
 
     /// Starts receiving every visible live source and stops the rest.
     fn sync_ingest(&mut self, cx: &mut Context<Self>) {
+        let aspect = self.preset().aspect;
+        self.ingest.settings.set(
+            aspect.w as f32 / aspect.h.max(1) as f32,
+            self.face_follow,
+            self.face_size.face_height(),
+        );
         let wanted: Vec<String> = if self.receive {
             self.sources
                 .iter()
@@ -216,6 +228,24 @@ impl Editor {
 
     pub fn set_receive(&mut self, on: bool, cx: &mut Context<Self>) {
         self.receive = on;
+        self.changed(cx);
+    }
+
+    /// Name of the face detector the workers use, once one is running.
+    pub fn face_detector(&self) -> Option<&'static str> {
+        if !self.face_follow {
+            return None;
+        }
+        self.ingest_views.values().find_map(|v| v.stats.detector)
+    }
+
+    pub fn set_face_follow(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.face_follow = on;
+        self.changed(cx);
+    }
+
+    pub fn set_face_size(&mut self, size: FaceSize, cx: &mut Context<Self>) {
+        self.face_size = size;
         self.changed(cx);
     }
 

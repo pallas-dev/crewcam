@@ -3,7 +3,8 @@
 
 use crate::{
     editor::{Editor, IngestView, REFRESH_EVERY, SourceStatus},
-    ingest::IngestState,
+    ingest::{FaceState, IngestState},
+    state::FaceSize,
     theme::{FONT, Theme, ThemeMode},
 };
 use crewcam_layout::{
@@ -144,8 +145,14 @@ fn describe_ingest(view: &IngestView) -> String {
                 Some(false) => " · CDN",
                 None => "",
             };
+            let face = match &view.stats.face {
+                FaceState::Found => "얼굴 추적 · ",
+                FaceState::NotFound => "얼굴 없음 · ",
+                FaceState::Unavailable(_) => "얼굴 감지 불가 · ",
+                FaceState::Off | FaceState::Starting => "",
+            };
             format!(
-                "수신 {:.0}fps · {:.1}Mbps{route}",
+                "{face}{:.0}fps · {:.1}Mbps{route}",
                 view.stats.fps, view.stats.mbps
             )
         }
@@ -799,6 +806,51 @@ impl Editor {
                 div()
                     .flex()
                     .flex_col()
+                    .gap_1p5()
+                    .pt_4()
+                    .border_t_1()
+                    .border_color(rgb(t.border))
+                    .child(section_label(t, "얼굴 맞춤"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1p5()
+                            .child(pill(t, "face-on", "켜기", self.face_follow).on_click(
+                                cx.listener(|this, _, _, cx| this.set_face_follow(true, cx)),
+                            ))
+                            .child(pill(t, "face-off", "끄기", !self.face_follow).on_click(
+                                cx.listener(|this, _, _, cx| this.set_face_follow(false, cx)),
+                            )),
+                    )
+                    .when(self.face_follow, |d| {
+                        d.child(section_label(t, "얼굴 크기")).child(
+                            div().flex().gap_1p5().children(FaceSize::ALL.into_iter().map(
+                                |size| {
+                                    pill(
+                                        t,
+                                        ("face-size", size as usize),
+                                        size.label(),
+                                        self.face_size == size,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_face_size(size, cx)
+                                    }))
+                                },
+                            )),
+                        )
+                    })
+                    .child(div().text_xs().text_color(rgb(t.text_muted)).child(
+                        if self.face_follow {
+                            "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 없으면 전체 화면을 보여줘요."
+                        } else {
+                            "방송 화면 전체를 슬롯 비율에 맞춰 가운데를 잘라 보여줘요."
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
                     .gap_1()
                     .pt_4()
                     .border_t_1()
@@ -890,6 +942,9 @@ impl Editor {
                 } else {
                     format!("영상 수신 {n}개 · {mbps:.1}Mbps · {decode}")
                 }
+            })
+            .when_some(self.face_detector(), |d, name| {
+                d.child(format!("얼굴 감지 {name}"))
             })
     }
 }

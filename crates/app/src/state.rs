@@ -20,6 +20,9 @@ pub struct Saved {
     pub next_seq: u64,
     /// Receive video for live sources through the SOOP Grid agent.
     pub receive: bool,
+    /// Crop each slot around the broadcaster's face.
+    pub face_follow: bool,
+    pub face_size: FaceSize,
 }
 
 impl Default for Saved {
@@ -34,6 +37,41 @@ impl Default for Saved {
             theme: ThemeMode::System,
             next_seq: 0,
             receive: true,
+            face_follow: true,
+            face_size: FaceSize::Medium,
+        }
+    }
+}
+
+/// How big the face is in a face-following crop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceSize {
+    /// More shoulders and background.
+    Small,
+    #[default]
+    Medium,
+    /// Close-up.
+    Large,
+}
+
+impl FaceSize {
+    pub const ALL: [FaceSize; 3] = [FaceSize::Small, FaceSize::Medium, FaceSize::Large];
+
+    /// Face box height as a fraction of the crop height.
+    pub fn face_height(self) -> f32 {
+        match self {
+            FaceSize::Small => 0.24,
+            FaceSize::Medium => 0.34,
+            FaceSize::Large => 0.46,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FaceSize::Small => "작게",
+            FaceSize::Medium => "보통",
+            FaceSize::Large => "크게",
         }
     }
 }

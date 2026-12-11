@@ -12,14 +12,17 @@ Phase 0 진행 중. 지금 동작하는 것:
 - SOOP 연동 (`crates/source-soop`): URL/아이디 파싱, 방송 상태·닉네임·해상도·화질 목록 조회
 - **그리드 수신** (`grid`, `media`): SOOP 그리드 에이전트로 1080p60 H.264 원본 수신. 1440p 방송은 1080p 화질을 자동으로 고르고, 여러 채널 동시 수신 지원 (5채널 확인)
 - **GPU 디코딩** (`crates/decode`): Media Foundation H.264 + D3D11(DXVA) 하드웨어 디코딩, 미리보기용 축소 BGRA 변환. GPU가 안 되면 소프트웨어로 대체
+- **얼굴 맞춤** (`crates/face`): YuNet 얼굴 감지(OpenCV Zoo, MIT, 230KB 모델 내장)를 Windows 내장 ONNX 런타임(WinML)으로 실행. 추가 DLL·모델 다운로드 없음. 한 사람을 골라 따라가며 흔들림 없이(데드존 + 부드러운 이동) 슬롯 비율에 맞춰 상반신으로 자르고, 얼굴이 없으면 전체 화면으로 돌아감. WinML을 못 쓰면 Windows 내장 FaceDetector로 대체
+- **SOOP 런처 자동 실행**: 그리드 런처(`SOOPLiveLauncher.exe`)가 꺼져 있으면 레지스트리(시작프로그램·설치 정보·`sooplive://`)와 기본 설치 경로에서 찾아 자동으로 실행. `CREWCAM_SOOP_LAUNCHER`로 경로 지정 가능
 - GPUI 에디터 (`crates/app`):
   - URL 입력(한글 IME 지원) → 실제 SOOP 조회 → 소스 추가, 30초마다 LIVE 상태 갱신
   - 미리보기, 프리셋 전환, 드래그로 순서 변경
   - **실제 영상 미리보기**: LIVE 소스를 자동으로 받아 슬롯에 표시(약 15fps). 헤더의 「영상 수신」으로 켜고 끔. 끊기면 자동 재연결
+  - **얼굴 맞춤 설정**: 오른쪽 패널에서 켜기/끄기, 얼굴 크기(작게/보통/크게). 소스 목록에 「얼굴 추적」/「얼굴 없음」 표시
   - 라이트 / 다크 / 시스템 테마
   - 소스·프리셋·테마를 `%APPDATA%\crewcam\state.json`에 저장 (`CREWCAM_STATE`로 경로 변경 가능)
 
-아직 없는 것: 얼굴 감지, 출력(Spout2/웹소스). 계획은 [docs/PLAN.md](docs/PLAN.md).
+아직 없는 것: 출력(Spout2/웹소스). 계획은 [docs/PLAN.md](docs/PLAN.md).
 
 ```powershell
 # SOOP 조회만 따로 시험하기
@@ -30,6 +33,9 @@ cargo run -p crewcam-source-soop --example grid_probe -- --secs 10 --out .\grid 
 
 # 수신 + GPU 디코딩 시험. 6초 받고 마지막 프레임을 PNG로 저장
 cargo run -p crewcam-decode --example grid_decode -- <아이디> 6 .\frame.png
+
+# 얼굴 감지 시험. 10초 받고 얼굴 표시한 전체 화면과 1:1 크롭을 PNG로 저장, 감지 시간 출력
+cargo run -p crewcam-face --release --example face_probe -- <아이디> 10 . 1.0
 ```
 
 ## 개발 환경 (Windows)
@@ -49,5 +55,10 @@ crates/
   layout/       슬롯 배치 계산, 소스 정렬 (UI·플랫폼 무관, 단위 테스트)
   source-soop/  SOOP URL 파싱, 라이브 조회, 그리드 에이전트 수신, 프레임/H.264 파싱
   decode/       H.264 하드웨어 디코딩 (Media Foundation + D3D11), NV12 → BGRA 축소
+  face/         얼굴 감지 (YuNet on WinML, Windows FaceDetector 대체), 얼굴 따라가기 크롭 계산
   app/          GPUI 에디터, 소스별 수신 스레드(ingest)
 ```
+
+## 함께 배포하는 서드파티 자료
+
+- `crates/face/models/face_detection_yunet_2023mar.onnx`: [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), Copyright (c) 2020 Shiqi Yu, MIT License (`crates/face/models/LICENSE-yunet`)

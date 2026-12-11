@@ -8,6 +8,7 @@
 
 mod api;
 pub mod grid;
+pub mod launcher;
 pub mod media;
 
 pub use api::{

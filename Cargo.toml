@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/layout", "crates/source-soop", "crates/decode", "crates/app"]
+members = [
+    "crates/layout",
+    "crates/source-soop",
+    "crates/decode",
+    "crates/face",
+    "crates/app",
+]
 default-members = ["crates/app"]
 
 [workspace.package]
@@ -13,6 +19,7 @@ repository = "https://github.com/pallas-dev/crewcam"
 crewcam-layout = { path = "crates/layout" }
 crewcam-source-soop = { path = "crates/source-soop" }
 crewcam-decode = { path = "crates/decode" }
+crewcam-face = { path = "crates/face" }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -24,4 +31,8 @@ opt-level = 2
 
 # Pixel loops (NV12 → BGRA) are far too slow unoptimized.
 [profile.dev.package.crewcam-decode]
+opt-level = 3
+
+# Detector input preparation is a per-pixel loop too.
+[profile.dev.package.crewcam-face]
 opt-level = 3

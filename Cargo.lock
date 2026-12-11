@@ -790,6 +790,7 @@ name = "crewcam"
 version = "0.1.0"
 dependencies = [
  "crewcam-decode",
+ "crewcam-face",
  "crewcam-layout",
  "crewcam-source-soop",
  "gpui",
@@ -811,6 +812,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "crewcam-face"
+version = "0.1.0"
+dependencies = [
+ "crewcam-decode",
+ "crewcam-source-soop",
+ "image",
+ "thiserror",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "crewcam-layout"
 version = "0.1.0"
 dependencies = [
@@ -826,6 +839,7 @@ dependencies = [
  "thiserror",
  "tungstenite",
  "ureq",
+ "windows-registry",
 ]
 
 [[package]]

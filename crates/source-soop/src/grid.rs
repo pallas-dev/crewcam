@@ -99,6 +99,10 @@ pub enum GridError {
         "SOOP 그리드 런처에 연결하지 못했어요 (127.0.0.1:{PACKAGE_PORT}). SOOP Live가 설치·실행 중인지 확인해 주세요: {0}"
     )]
     LauncherUnavailable(String),
+    #[error(
+        "SOOP 라이브 뷰어(그리드)가 설치돼 있지 않아요. sooplive.co.kr에서 설치한 뒤 다시 시도해 주세요"
+    )]
+    NotInstalled,
     #[error("그리드 에이전트 연결 실패: {0}")]
     Socket(String),
     #[error("그리드 에이전트가 오류를 보냈어요 (SVC {svc}, 코드 {code}): {data}")]
@@ -180,7 +184,9 @@ fn result_of(v: &Value) -> i64 {
 }
 
 /// Asks the launcher to start the Grid agent and returns its ports.
+/// Starts the launcher first if it is not running (see [`crate::launcher`]).
 pub fn start_agent(timeout: Duration) -> Result<AgentPorts, GridError> {
+    crate::launcher::ensure_launcher(Duration::from_secs(15))?;
     let mut ws = open(PACKAGE_PORT, "", "package", timeout)
         .map_err(|e| GridError::LauncherUnavailable(e.to_string()))?;
     ws.send(Message::text(
