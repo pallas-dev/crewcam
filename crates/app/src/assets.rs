@@ -51,7 +51,6 @@ icons! {
     Monitor => "monitor",
     Moon => "moon",
     Plus => "plus",
-    Portrait => "portrait",
     Refresh => "refresh",
     Search => "search",
     Sort => "sort",

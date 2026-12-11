@@ -1,6 +1,6 @@
 # crewcam
 
-합방·같이보기용 페이스캠 레이아웃 도구. SOOP 방송국 URL을 넣으면 그 방송을 원본 화질(1080p)로 받아 방송인 얼굴을 따라가며 잘라내고, 여러 명을 프리셋 레이아웃으로 묶어 OBS·프릭샷에 투명 배경 소스 하나로 내보냅니다.
+합방·같이보기용 페이스캠 레이아웃 도구. SOOP 방송국 URL을 넣으면 그 방송을 원본 화질(1080p)로 받아 방송인 얼굴을 따라가며 잘라내고, 여러 명을 한 레이아웃(사각형·원형 슬롯, 이름 표시)으로 묶어 OBS·프릭샷에 투명 배경 소스 하나로 내보냅니다.
 
 > 다른 방송인의 영상을 송출하는 도구입니다. **상대 방송인의 동의**를 받고, SOOP 이용약관과 초상권·저작권을 지켜서 사용하세요.
 
@@ -14,17 +14,17 @@ Phase 0 진행 중. 지금 동작하는 것:
 - **GPU 디코딩** (`crates/decode`): Media Foundation H.264 + D3D11(DXVA) 하드웨어 디코딩, 미리보기용 축소 BGRA 변환. GPU가 안 되면 소프트웨어로 대체
 - **얼굴 맞춤** (`crates/face`): YuNet 얼굴 감지(OpenCV Zoo, MIT, 230KB 모델 내장)를 Windows 내장 ONNX 런타임(WinML)으로 실행. 추가 DLL·모델 다운로드 없음. 한 사람을 골라 따라가며 흔들림 없이(데드존 + 부드러운 이동) 슬롯 비율에 맞춰 상반신으로 자르고, 얼굴이 없으면 전체 화면으로 돌아감. WinML을 못 쓰면 Windows 내장 FaceDetector로 대체
 - **인물 고르기** (`identity`): 한 방송에 여러 명이 나오면 방송 화면을 캡처해 따라갈 사람의 얼굴을 직접 고름. SFace(OpenCV Zoo, Apache 2.0) 얼굴 특징으로 비슷한 얼굴을 찾아 그 사람만 따라가고, 고른 인물은 저장돼 다음 실행에도 유지
-- **Spout2 출력** (`crates/output`): 모든 슬롯의 얼굴 크롭을 GPU에서 1920×1080(세로형 1080×1920) 투명 캔버스 하나로 합성해 Spout2 송출자 `crewcam-main`으로 최대 60fps 송출. 디코딩된 프레임을 CPU로 내리지 않음. OBS에서 「Spout2 Capture」로 받음. 오른쪽 패널 「출력」에서 켜고 끄며, 끄거나 종료하면 송출자 목록에서 바로 빠짐. 슬롯 불투명도(50~100%)를 정할 수 있고, 반투명·투명이 OBS에 그대로 보이려면 Spout2 Capture의 **Composite mode를 Default**로 바꿔야 함(기본값 Opaque는 배경이 검게 나옴)
+- **Spout2 출력** (`crates/output`): 모든 슬롯의 얼굴 크롭을 GPU에서 1920×1080 투명 캔버스 하나로 합성해 Spout2 송출자 `crewcam-main`으로 최대 60fps 송출. 디코딩된 프레임을 CPU로 내리지 않음. OBS에서 「Spout2 Capture」로 받음. 오른쪽 패널 「출력」에서 켜고 끄며, 끄거나 종료하면 송출자 목록에서 바로 빠짐. 슬롯은 사각형/원형(가장자리 안티에일리어싱), 방송인 이름은 흰 글씨+외곽선으로 직접 그려 넣음(Direct2D/DirectWrite). 투명 배경이 OBS에 그대로 보이려면 Spout2 Capture의 **Composite mode를 Default**로 바꿔야 함(기본값 Opaque는 배경이 검게 나옴)
 - **SOOP 런처 자동 실행**: 그리드 런처(`SOOPLiveLauncher.exe`)가 꺼져 있으면 레지스트리(시작프로그램·설치 정보·`sooplive://`)와 기본 설치 경로에서 찾아 자동으로 실행. `CREWCAM_SOOP_LAUNCHER`로 경로 지정 가능
 - GPUI 에디터 (`crates/app`):
   - URL 입력(한글 IME 지원) → 실제 SOOP 조회 → 소스 추가, 30초마다 LIVE 상태 갱신
-  - 미리보기, 프리셋 전환, 드래그로 순서 변경
+  - 미리보기, 드래그로 순서 변경. 오른쪽 패널에서 배치(하단/상단/좌측/우측/그리드), 모양(사각형/원형), 슬롯 비율, 이름 표시를 고름. 출력은 항상 가로 1920×1080
   - **실제 영상 미리보기**: LIVE 소스를 자동으로 받아 슬롯에 표시(약 15fps). 헤더의 「영상 수신」으로 켜고 끔. 끊기면 자동 재연결
   - **얼굴 맞춤 설정**: 오른쪽 패널에서 켜기/끄기, 얼굴 크기(작게/보통/크게). 소스 목록에 「얼굴 추적」/「얼굴 없음」 표시
   - **인물 고르기**: 슬롯을 선택하고 「인물 고르기」 → 캡처 화면에서 얼굴 클릭. 「자동으로」를 누르면 다시 가장 큰 얼굴을 따라감
   - 라이트 / 다크 / 시스템 테마 (토스 디자인 시스템 스타일: 토스 블루, 그레이 스케일, 둥근 카드)
   - 자체 제작 SVG 아이콘·로고 (`crates/app/assets`, 24px 그리드 아웃라인, 바이너리에 내장)
-  - 소스·프리셋·테마를 `%APPDATA%\crewcam\state.json`에 저장 (`CREWCAM_STATE`로 경로 변경 가능)
+  - 소스·레이아웃·테마를 `%APPDATA%\crewcam\state.json`에 저장 (`CREWCAM_STATE`로 경로 변경 가능)
 
 아직 없는 것: 웹소스·가상캠 출력. 계획은 [docs/PLAN.md](docs/PLAN.md).
 
@@ -48,7 +48,7 @@ cargo run -p crewcam-face --release --example face_probe -- <아이디> 10 . 1.0
 cargo run -p crewcam-face --release --example face_id_probe -- <아이디1> <아이디2> --secs 20
 
 # Spout2 시험: 테스트 패턴 송출 / crewcam-main 수신해서 fps 측정·PNG 저장
-cargo run -p crewcam-output --example spout_pattern -- 30 0.5   # 30초, 불투명도 50% (SPOUT_NAME=이름 으로 송출자 이름 변경)
+cargo run -p crewcam-output --example spout_pattern -- 30 circle   # 30초, 원형 슬롯 + 이름 (SPOUT_NAME=이름 으로 송출자 이름 변경)
 cargo run -p crewcam-output --example spout_receive -- crewcam-main .\spout.png
 ```
 

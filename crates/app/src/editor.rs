@@ -1,4 +1,4 @@
-//! Editor state: sources, their live status, presets and settings.
+//! Editor state: sources, their live status, the slot layout and settings.
 
 use crate::{
     assets::Icon,
@@ -10,10 +10,10 @@ use crate::{
 use crewcam_decode::PreviewFrame;
 use crewcam_face::Embedding;
 use crewcam_layout::{
-    Aspect, LayoutKind, Orientation, Preset, SLOT_SIZE_RANGE,
+    Aspect, CANVAS, LayoutKind, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
     order::{self, DropAction, OfflinePolicy, SortMode, Source},
 };
-use crewcam_output::{Layout as OutputLayout, OutputState, Slot as OutputSlot};
+use crewcam_output::{Layout as OutputLayout, OutputState, Shape, Slot as OutputSlot};
 use crewcam_source_soop::{Broadcast, LookupError, SoopClient, parse_station};
 use gpui::{Context, Entity, RenderImage, SharedString, Subscription, Window, prelude::*};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -88,8 +88,7 @@ pub struct Editor {
     pub status: HashMap<String, SourceStatus>,
     pub sort: SortMode,
     pub offline: OfflinePolicy,
-    pub presets: Vec<Preset>,
-    pub active: usize,
+    pub layout: SlotLayout,
     pub selected: Option<String>,
     pub theme_mode: ThemeMode,
     pub input: Entity<TextInput>,
@@ -100,8 +99,6 @@ pub struct Editor {
     pub face_size: FaceSize,
     /// Spout2 output switched on.
     pub spout: bool,
-    /// Slot opacity in the output, 0..1.
-    pub opacity: f32,
     /// What the Spout2 output last reported; `None` without a GPU device.
     pub output_state: Option<OutputState>,
     /// Picked person per source (face feature).
@@ -116,7 +113,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(start_preset: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved = state::load();
         let theme = Theme::resolve(saved.theme, window.appearance());
         let input = cx.new(|cx| {
@@ -144,12 +141,6 @@ impl Editor {
             }),
         ];
 
-        let wanted = start_preset.unwrap_or(saved.active_preset);
-        let active = saved
-            .presets
-            .iter()
-            .position(|p| p.id == wanted)
-            .unwrap_or(0);
         let status = saved
             .sources
             .iter()
@@ -164,8 +155,7 @@ impl Editor {
             status,
             sort: saved.sort,
             offline: saved.offline,
-            presets: saved.presets,
-            active,
+            layout: saved.layout,
             selected: None,
             theme_mode: saved.theme,
             input,
@@ -174,7 +164,6 @@ impl Editor {
             face_follow: saved.face_follow,
             face_size: saved.face_size,
             spout: saved.spout,
-            opacity: saved.opacity.clamp(0.1, 1.0),
             output_state: None,
             targets: saved.targets,
             picker: None,
@@ -199,14 +188,6 @@ impl Editor {
         Theme::resolve(self.theme_mode, window.appearance())
     }
 
-    pub fn preset(&self) -> &Preset {
-        &self.presets[self.active]
-    }
-
-    fn preset_mut(&mut self) -> &mut Preset {
-        &mut self.presets[self.active]
-    }
-
     pub fn status_of(&self, id: &str) -> &SourceStatus {
         self.status.get(id).unwrap_or(&SourceStatus::Checking)
     }
@@ -218,15 +199,13 @@ impl Editor {
             sources: self.sources.clone(),
             sort: self.sort,
             offline: self.offline,
-            presets: self.presets.clone(),
-            active_preset: self.preset().id.clone(),
+            layout: self.layout.clone(),
             theme: self.theme_mode,
             next_seq: self.next_seq,
             receive: self.receive,
             face_follow: self.face_follow,
             face_size: self.face_size,
             spout: self.spout,
-            opacity: self.opacity,
             targets: self.targets.clone(),
         };
         if let Err(e) = state::save(&saved) {
@@ -245,7 +224,7 @@ impl Editor {
 
     /// Starts receiving every visible live source and stops the rest.
     fn sync_ingest(&mut self, cx: &mut Context<Self>) {
-        let aspect = self.preset().aspect;
+        let aspect = self.layout.aspect();
         self.ingest.settings.set(
             aspect.w as f32 / aspect.h.max(1) as f32,
             self.face_follow,
@@ -277,18 +256,17 @@ impl Editor {
     }
 
     /// Hands the output the current canvas: every on-air slot whose video
-    /// is being received, at its place in the active preset.
+    /// is being received, at its place in the layout.
     fn sync_output(&self, receiving: &[String]) {
         let Some(output) = self.ingest.output() else {
             return;
         };
-        let preset = self.preset();
-        let (w, h) = preset.orientation.canvas_size();
+        let (w, h) = CANVAS;
         let display = order::sorted(&self.sources, self.sort);
         let air = order::on_air(&display, self.offline);
         let slots = air
             .iter()
-            .zip(crewcam_layout::compute(preset, air.len()))
+            .zip(crewcam_layout::compute(&self.layout, air.len()))
             .filter(|(s, _)| receiving.contains(&s.id))
             .map(|(s, r)| OutputSlot {
                 source: s.id.clone(),
@@ -296,19 +274,28 @@ impl Editor {
                 y: r.y,
                 w: r.w,
                 h: r.h,
+                label: self.layout.names.then(|| s.name.clone()),
             })
             .collect();
         output.set_layout(OutputLayout {
             width: w as u32,
             height: h as u32,
             slots,
-            opacity: self.opacity,
+            shape: match self.layout.shape {
+                SlotShape::Rect => Shape::Rect,
+                SlotShape::Circle => Shape::Circle,
+            },
         });
         output.set_enabled(self.spout);
     }
 
-    pub fn set_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
-        self.opacity = opacity.clamp(0.1, 1.0);
+    pub fn set_shape(&mut self, shape: SlotShape, cx: &mut Context<Self>) {
+        self.layout.shape = shape;
+        self.changed(cx);
+    }
+
+    pub fn set_names(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.layout.names = on;
         self.changed(cx);
     }
 
@@ -655,39 +642,19 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn activate_preset(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.presets.len() {
-            self.active = ix;
-            self.changed(cx);
-        }
-    }
-
-    /// Selects the first preset of `orientation` unless the active one already matches.
-    pub fn set_orientation(&mut self, orientation: Orientation, cx: &mut Context<Self>) {
-        if self.preset().orientation != orientation
-            && let Some(ix) = self
-                .presets
-                .iter()
-                .position(|p| p.orientation == orientation)
-        {
-            self.active = ix;
-            self.changed(cx);
-        }
-    }
-
     pub fn set_kind(&mut self, kind: LayoutKind, cx: &mut Context<Self>) {
-        self.preset_mut().kind = kind;
+        self.layout.kind = kind;
         self.changed(cx);
     }
 
     pub fn set_aspect(&mut self, aspect: Aspect, cx: &mut Context<Self>) {
-        self.preset_mut().aspect = aspect;
+        self.layout.aspect = aspect;
         self.changed(cx);
     }
 
     pub fn nudge_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let p = self.preset_mut();
-        p.slot_size = (p.slot_size + delta).clamp(SLOT_SIZE_RANGE.0, SLOT_SIZE_RANGE.1);
+        let l = &mut self.layout;
+        l.slot_size = (l.slot_size + delta).clamp(SLOT_SIZE_RANGE.0, SLOT_SIZE_RANGE.1);
         self.changed(cx);
     }
 
@@ -695,15 +662,6 @@ impl Editor {
         if let Some(s) = self.sources.iter_mut().find(|s| s.id == id) {
             s.visible = !s.visible;
         }
-        self.changed(cx);
-    }
-
-    pub fn clone_preset(&mut self, cx: &mut Context<Self>) {
-        let mut copy = self.preset().clone();
-        copy.id = format!("{}-{}", copy.id, self.presets.len());
-        copy.name = format!("{} 복사본", copy.name);
-        self.presets.push(copy);
-        self.active = self.presets.len() - 1;
         self.changed(cx);
     }
 

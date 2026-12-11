@@ -1,5 +1,5 @@
 //! Rendering for the editor window: top bar, source list, preview canvas,
-//! presets and the layout inspector. Styled after the Toss design system:
+//! and the layout inspector. Styled after the Toss design system:
 //! white cards with soft elevation on a gray-50 background, gray-filled
 //! controls, Toss Blue only for the main action and selections, red only for
 //! errors. Every color comes from [`Theme`].
@@ -13,7 +13,7 @@ use crate::{
 };
 use crewcam_face::SAME_PERSON;
 use crewcam_layout::{
-    Aspect, LayoutKind, Orientation, compute,
+    Aspect, CANVAS, LayoutKind, SlotShape, compute,
     order::{self, DropAction, OfflinePolicy, SortMode},
 };
 use crewcam_output::{OutputState, SENDER_NAME};
@@ -523,9 +523,6 @@ fn describe_ingest(view: &IngestView) -> String {
     }
 }
 
-/// Opacity steps offered for the output slots.
-const OPACITIES: [f32; 6] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
-
 /// Widths of the fixed side cards.
 const SOURCE_PANEL_W: f32 = 360.0;
 const INSPECTOR_W: f32 = 300.0;
@@ -538,16 +535,9 @@ const FRAME_PAD: f32 = 16.0;
 /// Horizontal space the center column spends around the canvas.
 const CENTER_CHROME_W: f32 = BODY_PAD * 4.0 + CARD_PAD * 2.0 + FRAME_PAD * 2.0 + 2.0;
 /// Vertical space taken by everything except the canvas: top bar, status
-/// bar, paddings, the title row, the preset rows and the gaps between them.
-const CENTER_CHROME_H: f32 = 57.0
-    + 34.0
-    + BODY_PAD * 2.0
-    + CARD_PAD * 2.0
-    + FRAME_PAD * 2.0
-    + 32.0
-    + 34.0
-    + 66.0
-    + 16.0 * 3.0;
+/// bar, paddings, the title row and the gap below it.
+const CENTER_CHROME_H: f32 =
+    57.0 + 34.0 + BODY_PAD * 2.0 + CARD_PAD * 2.0 + FRAME_PAD * 2.0 + 32.0 + 16.0;
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -592,7 +582,7 @@ impl Render for Editor {
 impl Editor {
     /// Largest preview that fits the center column while keeping the canvas aspect ratio.
     fn preview_size(&self, viewport_w: f32, viewport_h: f32) -> (f32, f32) {
-        let (cw, ch) = self.preset().orientation.canvas_size();
+        let (cw, ch) = CANVAS;
         let avail_w = (viewport_w - SOURCE_PANEL_W - INSPECTOR_W - CENTER_CHROME_W).max(160.0);
         let avail_h = (viewport_h - CENTER_CHROME_H).max(160.0);
         let scale = (avail_w / cw).min(avail_h / ch);
@@ -932,17 +922,16 @@ impl Editor {
     }
 
     fn center(&self, t: &Theme, (pw, ph): (f32, f32), cx: &mut Context<Self>) -> Div {
-        let preset = self.preset();
-        let landscape = preset.orientation == Orientation::Landscape;
-        let (cw, _) = preset.orientation.canvas_size();
-        let scale = pw / cw;
+        let layout = &self.layout;
+        let circle = layout.shape == SlotShape::Circle;
+        let scale = pw / CANVAS.0;
         let theme = *t;
         // Hairline between slots that touch.
         let slot_edge = if t.is_dark { 0xFFFFFF14 } else { 0x0000001A };
 
         let display = order::sorted(&self.sources, self.sort);
         let air = order::on_air(&display, self.offline);
-        let rects = compute(preset, air.len());
+        let rects = compute(layout, air.len());
 
         let slots = air.iter().zip(rects).enumerate().map(|(i, (s, r))| {
             let selected = self.selected.as_deref() == Some(s.id.as_str());
@@ -960,6 +949,7 @@ impl Editor {
                 .w(px(r.w * scale))
                 .h(px(r.h * scale))
                 .overflow_hidden()
+                .when(circle, |d| d.rounded_full())
                 .bg(rgb(t.slot))
                 .map(|d| {
                     if selected {
@@ -968,8 +958,7 @@ impl Editor {
                         d.border_1().border_color(rgba(slot_edge))
                     }
                 })
-                // Same opacity as the output; offline slots dimmed further.
-                .opacity(self.opacity * if s.live { 1.0 } else { 0.5 })
+                .when(!s.live, |d| d.opacity(0.5))
                 .cursor_grab()
                 .drag_over::<SlotDrag>(move |st, _, _, _| st.border_2().border_color(rgb(accent)))
                 .on_drag(drag, move |d: &SlotDrag, pos, _, cx| {
@@ -985,6 +974,7 @@ impl Editor {
                         img(p.image.clone())
                             .absolute()
                             .size_full()
+                            .when(circle, |i| i.rounded_full())
                             .object_fit(ObjectFit::Cover),
                     ),
                     // Head-and-shoulders placeholder until video frames arrive.
@@ -996,6 +986,8 @@ impl Editor {
                             .flex_col()
                             .items_center()
                             .justify_end()
+                            // Keep the shoulders inside a round slot.
+                            .when(circle, |d| d.pb(px(r.h * scale * 0.12)))
                             .child(
                                 div()
                                     .size(px(r.h * scale * 0.3))
@@ -1048,79 +1040,40 @@ impl Editor {
                             .child("OFFLINE"),
                     )
                 })
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .bg(rgba(t.name_tag_bg))
-                        .text_size(size::tiny())
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .child(s.name.clone()),
-                )
-        });
-
-        let presets = self
-            .presets
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.orientation == preset.orientation)
-            .map(|(ix, p)| {
-                let active = ix == self.active;
-                let hover = t.fill_hover;
-                div()
-                    .id(("preset", ix))
-                    .w(px(156.0))
-                    .px(px(14.0))
-                    .py(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .rounded(px(12.0))
-                    .border_1()
-                    .cursor_pointer()
-                    .map(|d| {
-                        if active {
-                            d.bg(rgb(t.accent_weak)).border_color(rgb(t.accent))
-                        } else {
-                            d.bg(rgb(t.fill))
-                                .border_color(transparent_black())
-                                .hover(move |d| d.bg(rgb(hover)))
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.activate_preset(ix, cx)))
-                    .child(
+                // The name as the output draws it: bottom-left, or centred low in a circle.
+                .when(layout.names, |d| {
+                    let inset = (r.h * 0.05).max(8.0) * scale;
+                    let text = (r.h * 0.085).clamp(16.0, 40.0) * scale;
+                    d.child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if active { t.accent_weak_text } else { t.text }))
-                            .truncate()
-                            .child(p.name.clone()),
-                    )
-                    .child(
-                        div()
+                            .absolute()
                             .flex()
-                            .justify_between()
-                            .text_size(size::tiny())
-                            .text_color(rgb(t.text_muted))
-                            .child(format!(
-                                "{} · {}:{}",
-                                kind_label(p.kind),
-                                p.aspect.w,
-                                p.aspect.h
-                            ))
+                            .map(|d| {
+                                if circle {
+                                    d.left_0()
+                                        .right_0()
+                                        .justify_center()
+                                        .bottom(px(r.h * scale * 0.12))
+                                } else {
+                                    d.left(px(inset)).right(px(inset)).bottom(px(inset))
+                                }
+                            })
                             .child(
                                 div()
-                                    .text_color(rgb(t.text_faint))
-                                    .child(format!("Ctrl+{}", ix + 1)),
+                                    .max_w(px(r.w * scale * if circle { 0.7 } else { 1.0 }))
+                                    .px(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0x00000066))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .text_size(px(text.max(12.0)))
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(s.name.clone()),
                             ),
                     )
-            });
+                })
+        });
 
-        let (hover, accent) = (t.accent_weak, t.accent);
         card(t)
             .flex_1()
             .min_w_0()
@@ -1138,16 +1091,9 @@ impl Editor {
                         div()
                             .text_size(size::title())
                             .font_weight(FontWeight::BOLD)
-                            .child(preset.name.clone()),
+                            .child("출력 화면"),
                     )
-                    .child(caption(
-                        t,
-                        if landscape {
-                            "가로형 1920×1080 · 투명 배경"
-                        } else {
-                            "세로형 1080×1920 · 투명 배경"
-                        },
-                    ))
+                    .child(caption(t, "1920×1080 · 투명 배경"))
                     .child(div().flex_1())
                     .child(caption(t, "슬롯 크기"))
                     .child(
@@ -1169,10 +1115,10 @@ impl Editor {
                                     .justify_center()
                                     .text_size(size::caption())
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if preset.kind == LayoutKind::Grid {
+                                    .child(if layout.kind == LayoutKind::Grid {
                                         "자동".to_string()
                                     } else {
-                                        format!("{}px", preset.slot_size)
+                                        format!("{}px", layout.slot_size)
                                     }),
                             )
                             .child(
@@ -1215,73 +1161,10 @@ impl Editor {
                             .children(slots),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(heading("프리셋"))
-                    .child(
-                        segmented(t)
-                            .child(
-                                segment(
-                                    t,
-                                    "tab-h",
-                                    Some(Icon::Landscape),
-                                    "가로형 16:9",
-                                    landscape,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.set_orientation(Orientation::Landscape, cx)
-                                    },
-                                )),
-                            )
-                            .child(
-                                segment(
-                                    t,
-                                    "tab-v",
-                                    Some(Icon::Portrait),
-                                    "세로형 9:16",
-                                    !landscape,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.set_orientation(Orientation::Portrait, cx)
-                                    },
-                                )),
-                            ),
-                    ),
-            )
-            .child(
-                div().flex().flex_wrap().gap_2().children(presets).child(
-                    div()
-                        .id("preset-clone")
-                        .w(px(156.0))
-                        .px(px(14.0))
-                        .py(px(12.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(12.0))
-                        .border_1()
-                        .border_dashed()
-                        .border_color(rgb(t.fill_hover))
-                        .text_size(size::caption())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(accent))
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(rgb(hover)))
-                        .gap_1()
-                        .on_click(cx.listener(|this, _, _, cx| this.clone_preset(cx)))
-                        .child(icon(Icon::Plus, px(16.0), accent))
-                        .child("새 프리셋으로 저장"),
-                ),
-            )
     }
 
     fn inspector(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let preset = self.preset();
+        let layout = &self.layout;
         let kinds = [
             LayoutKind::Bottom,
             LayoutKind::Top,
@@ -1298,7 +1181,7 @@ impl Editor {
 
         let display = order::sorted(&self.sources, self.sort);
         let air = order::on_air(&display, self.offline);
-        let rects = compute(preset, air.len());
+        let rects = compute(layout, air.len());
         let selected = self
             .selected
             .as_deref()
@@ -1323,7 +1206,7 @@ impl Editor {
                     .child(caption(t, "배치"))
                     .child(div().flex().gap_1p5().children(kinds.into_iter().enumerate().map(
                         |(i, kind)| {
-                            kind_tile(t, i, kind, preset.kind == kind).on_click(
+                            kind_tile(t, i, kind, layout.kind == kind).on_click(
                                 cx.listener(move |this, _, _, cx| this.set_kind(kind, cx)),
                             )
                         },
@@ -1334,40 +1217,57 @@ impl Editor {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(caption(t, "슬롯 비율 (사각형)"))
-                    .child(segmented(t).children(aspects.into_iter().enumerate().map(
-                        |(i, aspect)| {
-                            segment(
-                                t,
-                                ("aspect", i),
-                                None,
-                                format!("{}:{}", aspect.w, aspect.h),
-                                preset.aspect == aspect,
-                            )
-                            .flex_1()
-                            .px_0()
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_aspect(aspect, cx)))
-                        },
-                    ))),
+                    .child(caption(t, "모양"))
+                    .child(
+                        segmented(t)
+                            .children(
+                                [(SlotShape::Rect, "사각형"), (SlotShape::Circle, "원형")]
+                                    .into_iter()
+                                    .map(|(shape, label)| {
+                                        segment(t, label, None, label, layout.shape == shape)
+                                            .flex_1()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_shape(shape, cx)
+                                            }))
+                                    }),
+                            ),
+                    ),
             )
+            .when(layout.shape == SlotShape::Rect, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(caption(t, "슬롯 비율"))
+                        .child(segmented(t).children(aspects.into_iter().enumerate().map(
+                            |(i, aspect)| {
+                                segment(
+                                    t,
+                                    ("aspect", i),
+                                    None,
+                                    format!("{}:{}", aspect.w, aspect.h),
+                                    layout.aspect == aspect,
+                                )
+                                .flex_1()
+                                .px_0()
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.set_aspect(aspect, cx)),
+                                )
+                            },
+                        ))),
+                )
+            })
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(caption(t, "불투명도 (오버레이)"))
-                    .child(segmented(t).children(OPACITIES.into_iter().enumerate().map(
-                        |(i, o)| {
-                            segment(
-                                t,
-                                ("opacity", i),
-                                None,
-                                format!("{:.0}%", o * 100.0),
-                                (self.opacity - o).abs() < 0.01,
-                            )
-                            .flex_1()
-                            .px_0()
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_opacity(o, cx)))
+                    .items_center()
+                    .justify_between()
+                    .child(caption(t, "이름 표시"))
+                    .child(switch(t, "names", None, "", layout.names).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let on = !this.layout.names;
+                            this.set_names(on, cx)
                         },
                     ))),
             )
@@ -1805,7 +1705,6 @@ impl Editor {
                 .child(icon(glyph, px(14.0), faint))
                 .child(text)
         };
-        let (w, h) = self.preset().orientation.canvas_size();
         div()
             .flex()
             .items_center()
@@ -1837,12 +1736,15 @@ impl Editor {
                 format!("{}초마다 상태 갱신", REFRESH_EVERY.as_secs()),
             ))
             .child(item(
-                if w > h {
-                    Icon::Landscape
-                } else {
-                    Icon::Portrait
-                },
-                format!("출력 {w}×{h} · {}", self.preset().name),
+                Icon::Landscape,
+                format!(
+                    "출력 1920×1080 · {} · {}",
+                    kind_label(self.layout.kind),
+                    match self.layout.shape {
+                        SlotShape::Rect => "사각형",
+                        SlotShape::Circle => "원형",
+                    }
+                ),
             ))
             .child(item(
                 Icon::Video,

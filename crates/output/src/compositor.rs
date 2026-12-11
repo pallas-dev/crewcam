@@ -3,6 +3,7 @@
 //! BT.709 limited-range YUV to RGB and averages four taps per pixel so
 //! downscaled crops stay smooth.
 
+use crate::labels::{self, Labels};
 use crewcam_decode::{GpuFrame, Nv12};
 use thiserror::Error;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -32,18 +33,20 @@ const SHADER: &str = r#"
 cbuffer Slot : register(b0) {
     float4 dst; // x0, y0, x1, y1 in clip space
     float4 src; // u0, v0, u1, v1
-    float4 params; // x: opacity
+    float4 params; // x: 1 for a circle, yz: slot size in pixels
 };
-struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float2 local : TEXCOORD1; };
 VOut vs(uint id : SV_VertexID) {
     float2 t = float2(id & 1, id >> 1);
     VOut o;
     o.pos = float4(lerp(dst.x, dst.z, t.x), lerp(dst.y, dst.w, t.y), 0, 1);
     o.uv = lerp(src.xy, src.zw, t);
+    o.local = t;
     return o;
 }
 Texture2D<float> texY : register(t0);
 Texture2D<float2> texUV : register(t1);
+Texture2D<float4> texLabel : register(t2);
 SamplerState samp : register(s0);
 float3 rgb(float2 uv) {
     float y = (texY.Sample(samp, uv) - 16.0 / 255.0) * (255.0 / 219.0);
@@ -54,8 +57,21 @@ float4 ps(VOut i) : SV_Target {
     float2 dx = ddx(i.uv) * 0.25;
     float2 dy = ddy(i.uv) * 0.25;
     float3 c = rgb(i.uv - dx - dy) + rgb(i.uv + dx - dy) + rgb(i.uv - dx + dy) + rgb(i.uv + dx + dy);
+    float a = 1.0;
+    if (params.x > 0.5) {
+        // Anti-aliased circle inscribed in the slot.
+        float2 p = (i.local - 0.5) * params.yz;
+        a = saturate(min(params.y, params.z) * 0.5 - length(p) + 0.5);
+        clip(a - 0.001);
+    }
     // Straight (not premultiplied) alpha, as OBS blends by default.
-    return float4(c * 0.25, params.x);
+    return float4(c * 0.25, a);
+}
+float4 ps_label(VOut i) : SV_Target {
+    float4 c = texLabel.Sample(samp, i.uv);
+    clip(c.a - 0.002);
+    // Direct2D drew it premultiplied; blending wants it straight.
+    return float4(c.rgb / c.a, c.a);
 }
 "#;
 
@@ -214,8 +230,10 @@ pub struct Draw {
     pub dst: [f32; 4],
     /// Source crop, normalized: x, y, w, h.
     pub crop: [f32; 4],
-    /// 0 (invisible) to 1 (opaque).
-    pub opacity: f32,
+    /// Cut the slot to the circle inscribed in it.
+    pub circle: bool,
+    /// Name shown on the slot.
+    pub label: Option<String>,
     pub source: SourceTexture,
 }
 
@@ -238,6 +256,11 @@ pub struct Compositor {
     ctx: ID3D11DeviceContext,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    label_ps: ID3D11PixelShader,
+    /// Alpha blending, for labels over the video.
+    blend: ID3D11BlendState,
+    /// `None` when Direct2D/DirectWrite is unavailable: slots go without names.
+    labels: Option<Labels>,
     sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
     constants: ID3D11Buffer,
@@ -251,13 +274,32 @@ impl Compositor {
     pub fn new(device: &ID3D11Device, ctx: &ID3D11DeviceContext) -> Result<Self, CompositorError> {
         let vs_code = compile("vs", "vs_4_0")?;
         let ps_code = compile("ps", "ps_4_0")?;
+        let label_code = compile("ps_label", "ps_4_0")?;
         unsafe {
-            let (mut vs, mut ps) = (None, None);
+            let (mut vs, mut ps, mut label_ps) = (None, None, None);
             device
                 .CreateVertexShader(blob_bytes(&vs_code), None, Some(&mut vs))
                 .map_err(res)?;
             device
                 .CreatePixelShader(blob_bytes(&ps_code), None, Some(&mut ps))
+                .map_err(res)?;
+            device
+                .CreatePixelShader(blob_bytes(&label_code), None, Some(&mut label_ps))
+                .map_err(res)?;
+            let mut bd = D3D11_BLEND_DESC::default();
+            bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_SRC_ALPHA,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend = None;
+            device
+                .CreateBlendState(&bd, Some(&mut blend))
                 .map_err(res)?;
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -298,6 +340,9 @@ impl Compositor {
                 ctx: ctx.clone(),
                 vs: vs.ok_or_else(missing)?,
                 ps: ps.ok_or_else(missing)?,
+                label_ps: label_ps.ok_or_else(missing)?,
+                blend: blend.ok_or_else(missing)?,
+                labels: Labels::new().ok(),
                 sampler: sampler.ok_or_else(missing)?,
                 raster: raster.ok_or_else(missing)?,
                 constants: constants.ok_or_else(missing)?,
@@ -381,44 +426,91 @@ impl Compositor {
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
 
+            let clip = |x: f32, y: f32, w: f32, h: f32| {
+                [
+                    x / fw * 2.0 - 1.0,
+                    1.0 - y / fh * 2.0,
+                    (x + w) / fw * 2.0 - 1.0,
+                    1.0 - (y + h) / fh * 2.0,
+                ]
+            };
             for d in draws {
                 let [x, y, w, h] = d.dst;
                 let [cx, cy, cw, ch] = d.crop;
                 let c = SlotConstants {
-                    dst: [
-                        x / fw * 2.0 - 1.0,
-                        1.0 - y / fh * 2.0,
-                        (x + w) / fw * 2.0 - 1.0,
-                        1.0 - (y + h) / fh * 2.0,
-                    ],
+                    dst: clip(x, y, w, h),
                     src: [cx, cy, cx + cw, cy + ch],
-                    params: [d.opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+                    params: [if d.circle { 1.0 } else { 0.0 }, w, h, 0.0],
                 };
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                if ctx
-                    .Map(
-                        &self.constants,
-                        0,
-                        D3D11_MAP_WRITE_DISCARD,
-                        0,
-                        Some(&mut mapped),
-                    )
-                    .is_err()
-                {
+                if !self.set_constants(c) {
                     continue;
                 }
-                std::ptr::write(mapped.pData.cast::<SlotConstants>(), c);
-                ctx.Unmap(&self.constants, 0);
                 ctx.PSSetShaderResources(
                     0,
                     Some(&[Some(d.source.y.clone()), Some(d.source.uv.clone())]),
                 );
                 ctx.Draw(4, 0);
             }
-            // Unbind so sources can be written again without hazards.
             ctx.PSSetShaderResources(0, Some(&[None, None]));
+
+            // Names on top, blended over the video.
+            if let Some(labels) = self.labels.as_mut() {
+                let mut placed = Vec::new();
+                for d in draws {
+                    let Some(text) = d.label.as_deref().filter(|t| !t.trim().is_empty()) else {
+                        continue;
+                    };
+                    let size = labels::text_size(d.dst[3]);
+                    let (_, max_width) = labels::place(d.dst, d.circle, None);
+                    if let Some(l) = labels.get(&self.device, text, size, max_width) {
+                        let (lw, lh) = (l.width as f32, l.height as f32);
+                        let ([lx, ly], _) = labels::place(d.dst, d.circle, Some((lw, lh, l.pad)));
+                        placed.push((clip(lx, ly, lw, lh), l.view));
+                    }
+                }
+                labels.end_frame();
+                ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
+                ctx.PSSetShader(&self.label_ps, None);
+                for (dst, view) in placed {
+                    let c = SlotConstants {
+                        dst,
+                        src: [0.0, 0.0, 1.0, 1.0],
+                        params: [0.0; 4],
+                    };
+                    if self.set_constants(c) {
+                        ctx.PSSetShaderResources(2, Some(&[Some(view)]));
+                        ctx.Draw(4, 0);
+                    }
+                }
+                ctx.PSSetShaderResources(2, Some(&[None]));
+                ctx.OMSetBlendState(None, None, 0xffff_ffff);
+            }
+            // Unbind so sources can be written again without hazards.
             ctx.OMSetRenderTargets(None, None);
         }
         Ok(texture)
+    }
+
+    /// Fills the constant buffer; false if it could not be mapped.
+    fn set_constants(&self, c: SlotConstants) -> bool {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            if self
+                .ctx
+                .Map(
+                    &self.constants,
+                    0,
+                    D3D11_MAP_WRITE_DISCARD,
+                    0,
+                    Some(&mut mapped),
+                )
+                .is_err()
+            {
+                return false;
+            }
+            std::ptr::write(mapped.pData.cast::<SlotConstants>(), c);
+            self.ctx.Unmap(&self.constants, 0);
+        }
+        true
     }
 }

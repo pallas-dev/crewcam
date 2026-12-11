@@ -8,6 +8,7 @@
 //!   changed, and hands the canvas to the [`spout::SpoutSender`].
 
 pub mod compositor;
+mod labels;
 pub mod spout;
 
 use compositor::{Compositor, Draw, SourceTexture};
@@ -33,15 +34,26 @@ pub struct Slot {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Name drawn on the slot, if any.
+    pub label: Option<String>,
 }
 
+/// Slot shape on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Shape {
+    #[default]
+    Rect,
+    /// The circle inscribed in the slot; the rest stays transparent.
+    Circle,
+}
+
+/// The canvas: everything outside the slots is transparent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     pub width: u32,
     pub height: u32,
     pub slots: Vec<Slot>,
-    /// Slot opacity, 0..1 (the canvas around slots is always transparent).
-    pub opacity: f32,
+    pub shape: Shape,
 }
 
 impl Default for Layout {
@@ -50,7 +62,7 @@ impl Default for Layout {
             width: 1920,
             height: 1080,
             slots: Vec::new(),
-            opacity: 1.0,
+            shape: Shape::Rect,
         }
     }
 }
@@ -309,7 +321,8 @@ fn render_loop(inner: Arc<Inner>) {
                         Some(Draw {
                             dst: [slot.x, slot.y, slot.w, slot.h],
                             crop: feed.crop,
-                            opacity: layout.opacity,
+                            circle: layout.shape == Shape::Circle,
+                            label: slot.label.clone(),
                             source: feed.texture.clone()?,
                         })
                     })

@@ -2,10 +2,11 @@
 
 use crate::theme::ThemeMode;
 use crewcam_layout::{
-    Preset, default_presets,
+    SlotLayout,
     order::{OfflinePolicy, SortMode, Source},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{collections::HashMap, fs, io, path::PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,8 +15,8 @@ pub struct Saved {
     pub sources: Vec<Source>,
     pub sort: SortMode,
     pub offline: OfflinePolicy,
-    pub presets: Vec<Preset>,
-    pub active_preset: String,
+    /// Arrangement and look of the slots.
+    pub layout: SlotLayout,
     pub theme: ThemeMode,
     pub next_seq: u64,
     /// Receive video for live sources through the SOOP Grid agent.
@@ -25,28 +26,23 @@ pub struct Saved {
     pub face_size: FaceSize,
     /// Publish the composited canvas as a Spout2 sender for OBS.
     pub spout: bool,
-    /// Opacity of the slots in the output (0..1); the rest is transparent.
-    pub opacity: f32,
     /// Picked person per source: their face feature (SFace, 128 numbers).
     pub targets: HashMap<String, Vec<f32>>,
 }
 
 impl Default for Saved {
     fn default() -> Self {
-        let presets = default_presets();
         Self {
             sources: Vec::new(),
             sort: SortMode::Manual,
             offline: OfflinePolicy::Hide,
-            active_preset: presets[0].id.clone(),
-            presets,
+            layout: SlotLayout::default(),
             theme: ThemeMode::System,
             next_seq: 0,
             receive: true,
             face_follow: true,
             face_size: FaceSize::Medium,
             spout: true,
-            opacity: 0.8,
             targets: HashMap::new(),
         }
     }
@@ -102,18 +98,34 @@ pub fn load() -> Saved {
     let Ok(text) = fs::read_to_string(&path) else {
         return Saved::default();
     };
-    match serde_json::from_str::<Saved>(&text) {
-        Ok(mut saved) => {
-            if saved.presets.is_empty() {
-                saved.presets = default_presets();
-            }
-            saved
-        }
+    match parse(&text) {
+        Ok(saved) => saved,
         Err(e) => {
             eprintln!("crewcam: ignoring unreadable {}: {e}", path.display());
             Saved::default()
         }
     }
+}
+
+/// Reads saved state, carrying over the slot layout from the older format
+/// that kept several presets (landscape ones only: the canvas no longer turns).
+fn parse(text: &str) -> serde_json::Result<Saved> {
+    let mut v: Value = serde_json::from_str(text)?;
+    if let Some(obj) = v.as_object_mut()
+        && !obj.contains_key("layout")
+        && let Some(Value::Array(presets)) = obj.remove("presets")
+    {
+        let active = obj.remove("active_preset");
+        let preset = presets
+            .iter()
+            .find(|p| Some(&p["id"]) == active.as_ref())
+            .filter(|p| p["orientation"] != "portrait")
+            .or_else(|| presets.iter().find(|p| p["orientation"] == "landscape"));
+        if let Some(p) = preset {
+            obj.insert("layout".into(), p.clone());
+        }
+    }
+    serde_json::from_value(v)
 }
 
 /// Writes state atomically (temp file + rename).
@@ -126,4 +138,46 @@ pub fn save(saved: &Saved) -> io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(saved)?)?;
     fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crewcam_layout::{Aspect, LayoutKind, SlotShape};
+
+    #[test]
+    fn keeps_the_active_landscape_preset_from_older_state() {
+        let old = r#"{"presets":[
+            {"id":"bottom-bar","name":"하단 바","orientation":"landscape","kind":"bottom",
+             "slot_size":260.0,"gap":12.0,"margin":24.0,"aspect":{"w":1,"h":1}},
+            {"id":"talk-grid","name":"토크 그리드","orientation":"landscape","kind":"grid",
+             "slot_size":240.0,"gap":16.0,"margin":40.0,"aspect":{"w":4,"h":3}}],
+            "active_preset":"talk-grid","opacity":0.8,"face_follow":false}"#;
+        let s = parse(old).unwrap();
+        assert_eq!(s.layout.kind, LayoutKind::Grid);
+        assert_eq!(s.layout.aspect, Aspect::FOUR_THREE);
+        assert_eq!(s.layout.shape, SlotShape::Rect);
+        assert!(s.layout.names);
+        assert!(!s.face_follow);
+    }
+
+    #[test]
+    fn a_portrait_preset_falls_back_to_a_landscape_one() {
+        let old = r#"{"presets":[
+            {"id":"right-stack","orientation":"landscape","kind":"right",
+             "slot_size":240.0,"gap":10.0,"margin":24.0,"aspect":{"w":4,"h":3}},
+            {"id":"portrait-grid","orientation":"portrait","kind":"grid",
+             "slot_size":300.0,"gap":12.0,"margin":32.0,"aspect":{"w":3,"h":4}}],
+            "active_preset":"portrait-grid"}"#;
+        assert_eq!(parse(old).unwrap().layout.kind, LayoutKind::Right);
+    }
+
+    #[test]
+    fn saved_state_round_trips() {
+        let mut s = Saved::default();
+        s.layout.shape = SlotShape::Circle;
+        s.layout.names = false;
+        let back = parse(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.layout, s.layout);
+    }
 }

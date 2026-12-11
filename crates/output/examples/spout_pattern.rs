@@ -1,7 +1,7 @@
 //! Sends a test pattern through the real compositor + Spout sender.
 //!
 //! ```text
-//! cargo run -p crewcam-output --example spout_pattern -- [seconds] [opacity]
+//! cargo run -p crewcam-output --example spout_pattern -- [seconds] [rect|circle]
 //! ```
 //!
 //! `SPOUT_NAME` overrides the sender name, so it can run next to the app.
@@ -10,7 +10,7 @@
 //! the second slot crops only its top-left (red) quarter.
 
 use crewcam_decode::{GpuDevice, Nv12};
-use crewcam_output::{Layout, Output, OutputState, SENDER_NAME, Slot};
+use crewcam_output::{Layout, Output, OutputState, SENDER_NAME, Shape, Slot};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,7 @@ fn main() {
                 y: 100.0,
                 w: 640.0,
                 h: 360.0,
+                label: Some("김민교.".into()),
             },
             Slot {
                 source: "b".into(),
@@ -80,13 +81,15 @@ fn main() {
                 y: 600.0,
                 w: 300.0,
                 h: 300.0,
+                label: Some("아주아주 긴 방송인 이름 테스트".into()),
             },
         ],
-        // Optional opacity (0..1) as the first argument after seconds.
-        opacity: std::env::args()
-            .nth(2)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1.0),
+        // `circle` as the argument after seconds cuts slots round.
+        shape: if std::env::args().nth(2).as_deref() == Some("circle") {
+            Shape::Circle
+        } else {
+            Shape::Rect
+        },
     });
     output.set_enabled(true);
     let end = Instant::now() + Duration::from_secs(secs);

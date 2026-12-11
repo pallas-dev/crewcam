@@ -1,33 +1,16 @@
 //! Layout engine for crewcam.
 //!
-//! A [`Preset`] describes how face-cam slots are arranged on the output canvas
-//! (1920×1080 landscape or 1080×1920 portrait). [`compute`] turns a preset and a
-//! slot count into concrete pixel rectangles. Ordering of sources (manual drag
+//! A [`SlotLayout`] describes how face-cam slots are arranged on the
+//! 1920×1080 output canvas and how they look. [`compute`] turns it and a slot
+//! count into concrete pixel rectangles. Ordering of sources (manual drag
 //! order, A→Z, …) lives in [`order`].
 
 pub mod order;
 
 use serde::{Deserialize, Serialize};
 
-/// Output canvas orientation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Orientation {
-    /// 16:9, 1920×1080.
-    Landscape,
-    /// 9:16, 1080×1920.
-    Portrait,
-}
-
-impl Orientation {
-    /// Canvas size in pixels as `(width, height)`.
-    pub fn canvas_size(self) -> (f32, f32) {
-        match self {
-            Orientation::Landscape => (1920.0, 1080.0),
-            Orientation::Portrait => (1080.0, 1920.0),
-        }
-    }
-}
+/// Output canvas size in pixels: always 16:9 landscape.
+pub const CANVAS: (f32, f32) = (1920.0, 1080.0);
 
 /// How slots are arranged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +25,7 @@ pub enum LayoutKind {
     /// A column along the right edge; wraps leftward.
     Right,
     /// A centered grid that picks the column count giving the largest slots.
-    /// Ignores [`Preset::slot_size`].
+    /// Ignores [`SlotLayout::slot_size`].
     Grid,
 }
 
@@ -65,12 +48,20 @@ impl Aspect {
     }
 }
 
-/// A saved layout preset.
+/// What a slot looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotShape {
+    #[default]
+    Rect,
+    /// A circle; the slot is always square.
+    Circle,
+}
+
+/// The arrangement and look of the slots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Preset {
-    pub id: String,
-    pub name: String,
-    pub orientation: Orientation,
+#[serde(default)]
+pub struct SlotLayout {
     pub kind: LayoutKind,
     /// Slot width in canvas pixels (ignored by [`LayoutKind::Grid`]).
     pub slot_size: f32,
@@ -78,7 +69,35 @@ pub struct Preset {
     pub gap: f32,
     /// Distance from the canvas edges in canvas pixels.
     pub margin: f32,
+    /// Ratio of rectangular slots; see [`SlotLayout::aspect`].
     pub aspect: Aspect,
+    pub shape: SlotShape,
+    /// Show each broadcaster's name on their slot.
+    pub names: bool,
+}
+
+impl Default for SlotLayout {
+    fn default() -> Self {
+        Self {
+            kind: LayoutKind::Bottom,
+            slot_size: 260.0,
+            gap: 12.0,
+            margin: 24.0,
+            aspect: Aspect::SQUARE,
+            shape: SlotShape::Rect,
+            names: true,
+        }
+    }
+}
+
+impl SlotLayout {
+    /// The ratio slots really get: circles are always square.
+    pub fn aspect(&self) -> Aspect {
+        match self.shape {
+            SlotShape::Circle => Aspect::SQUARE,
+            SlotShape::Rect => self.aspect,
+        }
+    }
 }
 
 /// Smallest and largest slot width the editor allows.
@@ -104,18 +123,18 @@ impl Rect {
 }
 
 /// Computes the slot rectangles for `count` sources, in on-air order.
-pub fn compute(preset: &Preset, count: usize) -> Vec<Rect> {
+pub fn compute(layout: &SlotLayout, count: usize) -> Vec<Rect> {
     if count == 0 {
         return Vec::new();
     }
-    let (cw, ch) = preset.orientation.canvas_size();
-    let ratio = preset.aspect.ratio();
-    let gap = preset.gap.max(0.0);
-    let margin = preset.margin.max(0.0).min(cw.min(ch) / 2.0 - 1.0);
+    let (cw, ch) = CANVAS;
+    let ratio = layout.aspect().ratio();
+    let gap = layout.gap.max(0.0);
+    let margin = layout.margin.max(0.0).min(cw.min(ch) / 2.0 - 1.0);
 
-    match preset.kind {
+    match layout.kind {
         LayoutKind::Grid => grid(count, cw, ch, ratio, gap, margin),
-        kind => edge(kind, count, preset.slot_size, cw, ch, ratio, gap, margin),
+        kind => edge(kind, count, layout.slot_size, cw, ch, ratio, gap, margin),
     }
 }
 
@@ -216,95 +235,25 @@ fn edge(
         .collect()
 }
 
-/// The presets a fresh install starts with.
-pub fn default_presets() -> Vec<Preset> {
-    let p = |id: &str, name: &str, orientation, kind, slot_size, gap, margin, aspect| Preset {
-        id: id.into(),
-        name: name.into(),
-        orientation,
-        kind,
-        slot_size,
-        gap,
-        margin,
-        aspect,
-    };
-    use LayoutKind::*;
-    use Orientation::*;
-    vec![
-        p(
-            "bottom-bar",
-            "하단 바",
-            Landscape,
-            Bottom,
-            260.0,
-            12.0,
-            24.0,
-            Aspect::SQUARE,
-        ),
-        p(
-            "right-stack",
-            "우측 스택",
-            Landscape,
-            Right,
-            240.0,
-            10.0,
-            24.0,
-            Aspect::FOUR_THREE,
-        ),
-        p(
-            "talk-grid",
-            "토크 그리드",
-            Landscape,
-            Grid,
-            300.0,
-            16.0,
-            40.0,
-            Aspect::SIXTEEN_NINE,
-        ),
-        p(
-            "portrait-bottom",
-            "세로 하단",
-            Portrait,
-            Bottom,
-            340.0,
-            10.0,
-            24.0,
-            Aspect::SQUARE,
-        ),
-        p(
-            "portrait-grid",
-            "세로 그리드",
-            Portrait,
-            Grid,
-            300.0,
-            12.0,
-            32.0,
-            Aspect::THREE_FOUR,
-        ),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const EPS: f32 = 0.01;
 
-    fn preset(kind: LayoutKind, orientation: Orientation, size: f32, aspect: Aspect) -> Preset {
-        Preset {
-            id: "t".into(),
-            name: "t".into(),
-            orientation,
+    fn layout(kind: LayoutKind, size: f32, aspect: Aspect) -> SlotLayout {
+        SlotLayout {
             kind,
             slot_size: size,
             gap: 10.0,
             margin: 20.0,
             aspect,
+            ..SlotLayout::default()
         }
     }
 
-    fn inside_canvas(p: &Preset, rects: &[Rect]) {
-        let (cw, ch) = p.orientation.canvas_size();
+    fn inside_canvas(rects: &[Rect]) {
+        let (cw, ch) = CANVAS;
         for r in rects {
             assert!(r.x >= -EPS && r.y >= -EPS, "{r:?} starts outside canvas");
             assert!(
@@ -328,24 +277,14 @@ mod tests {
 
     #[test]
     fn zero_sources_gives_no_slots() {
-        let p = preset(
-            LayoutKind::Bottom,
-            Orientation::Landscape,
-            200.0,
-            Aspect::SQUARE,
-        );
-        assert!(compute(&p, 0).is_empty());
+        let l = layout(LayoutKind::Bottom, 200.0, Aspect::SQUARE);
+        assert!(compute(&l, 0).is_empty());
     }
 
     #[test]
     fn bottom_bar_is_centered_single_row() {
-        let p = preset(
-            LayoutKind::Bottom,
-            Orientation::Landscape,
-            200.0,
-            Aspect::SQUARE,
-        );
-        let r = compute(&p, 4);
+        let l = layout(LayoutKind::Bottom, 200.0, Aspect::SQUARE);
+        let r = compute(&l, 4);
         assert_eq!(r.len(), 4);
         let row_w = 4.0 * 200.0 + 3.0 * 10.0;
         assert!((r[0].x - (1920.0 - row_w) / 2.0).abs() < EPS);
@@ -355,53 +294,38 @@ mod tests {
         }
         // Left-to-right in order.
         assert!(r.windows(2).all(|w| w[0].x < w[1].x));
-        inside_canvas(&p, &r);
+        inside_canvas(&r);
     }
 
     #[test]
     fn bottom_bar_wraps_upward_when_full() {
-        let p = preset(
-            LayoutKind::Bottom,
-            Orientation::Landscape,
-            600.0,
-            Aspect::SQUARE,
-        );
+        let l = layout(LayoutKind::Bottom, 600.0, Aspect::SQUARE);
         // (1880 + 10) / (600 + 10) = 3 per line.
-        let r = compute(&p, 4);
+        let r = compute(&l, 4);
         assert!((r[0].y - r[2].y).abs() < EPS);
         assert!(r[3].y < r[0].y, "4th slot should sit on a higher line");
-        inside_canvas(&p, &r);
+        inside_canvas(&r);
         no_overlap(&r);
     }
 
     #[test]
     fn right_stack_hugs_right_edge() {
-        let p = preset(
-            LayoutKind::Right,
-            Orientation::Landscape,
-            240.0,
-            Aspect::FOUR_THREE,
-        );
-        let r = compute(&p, 3);
+        let l = layout(LayoutKind::Right, 240.0, Aspect::FOUR_THREE);
+        let r = compute(&l, 3);
         for s in &r {
             assert!((s.right() - (1920.0 - 20.0)).abs() < EPS);
             assert!((s.h - 180.0).abs() < EPS);
         }
         assert!(r.windows(2).all(|w| w[0].y < w[1].y));
-        inside_canvas(&p, &r);
+        inside_canvas(&r);
     }
 
     #[test]
-    fn grid_six_landscape_fits_and_does_not_overlap() {
-        let p = preset(
-            LayoutKind::Grid,
-            Orientation::Landscape,
-            0.0,
-            Aspect::SIXTEEN_NINE,
-        );
-        let r = compute(&p, 6);
+    fn grid_six_fits_and_does_not_overlap() {
+        let l = layout(LayoutKind::Grid, 0.0, Aspect::SIXTEEN_NINE);
+        let r = compute(&l, 6);
         assert_eq!(r.len(), 6);
-        inside_canvas(&p, &r);
+        inside_canvas(&r);
         no_overlap(&r);
         // All slots share a size and keep the aspect ratio.
         for s in &r {
@@ -412,23 +336,14 @@ mod tests {
 
     #[test]
     fn grid_centers_a_short_last_row() {
-        let p = preset(
-            LayoutKind::Grid,
-            Orientation::Landscape,
-            0.0,
-            Aspect::SQUARE,
-        );
-        let r = compute(&p, 5);
+        let l = layout(LayoutKind::Grid, 0.0, Aspect::SQUARE);
+        let r = compute(&l, 5);
         let last = r.last().unwrap();
-        let centre = last.x + last.w / 2.0;
         // A lone or partial last row should be centered horizontally.
         let row: Vec<_> = r.iter().filter(|s| (s.y - last.y).abs() < EPS).collect();
         let left = row.iter().map(|s| s.x).fold(f32::MAX, f32::min);
         let right = row.iter().map(|s| s.right()).fold(f32::MIN, f32::max);
-        assert!(
-            ((left + right) / 2.0 - 960.0).abs() < EPS,
-            "row centre {centre}"
-        );
+        assert!(((left + right) / 2.0 - 960.0).abs() < EPS);
     }
 
     #[test]
@@ -440,54 +355,51 @@ mod tests {
             LayoutKind::Right,
             LayoutKind::Grid,
         ] {
-            for orientation in [Orientation::Landscape, Orientation::Portrait] {
-                let p = preset(kind, orientation, 160.0, Aspect::FOUR_THREE);
-                let r = compute(&p, 12);
-                assert_eq!(r.len(), 12);
-                inside_canvas(&p, &r);
-                no_overlap(&r);
-            }
+            let l = layout(kind, 160.0, Aspect::FOUR_THREE);
+            let r = compute(&l, 12);
+            assert_eq!(r.len(), 12);
+            inside_canvas(&r);
+            no_overlap(&r);
         }
     }
 
     #[test]
     fn big_slots_with_many_sources_shrink_to_fit() {
         // 640px squares, 2 per line → 6 lines would need ~3.9k px of height.
-        let p = preset(
-            LayoutKind::Bottom,
-            Orientation::Landscape,
-            640.0,
-            Aspect::SQUARE,
-        );
-        let r = compute(&p, 12);
+        let l = layout(LayoutKind::Bottom, 640.0, Aspect::SQUARE);
+        let r = compute(&l, 12);
         assert!(r[0].w < 640.0);
-        inside_canvas(&p, &r);
+        inside_canvas(&r);
         no_overlap(&r);
     }
 
     #[test]
     fn oversized_slot_is_clamped_to_canvas() {
-        let p = preset(
-            LayoutKind::Left,
-            Orientation::Portrait,
-            640.0,
-            Aspect::THREE_FOUR,
-        );
-        let r = compute(&p, 2);
-        inside_canvas(&p, &r);
+        let l = layout(LayoutKind::Left, 640.0, Aspect::THREE_FOUR);
+        inside_canvas(&compute(&l, 2));
     }
 
     #[test]
-    fn portrait_canvas_size() {
-        assert_eq!(Orientation::Portrait.canvas_size(), (1080.0, 1920.0));
+    fn circles_are_square_whatever_the_ratio() {
+        let mut l = layout(LayoutKind::Left, 200.0, Aspect::SIXTEEN_NINE);
+        l.shape = SlotShape::Circle;
+        for s in compute(&l, 3) {
+            assert!((s.w - s.h).abs() < EPS);
+        }
+        // The chosen ratio is kept for when slots go back to rectangles.
+        assert_eq!(l.aspect, Aspect::SIXTEEN_NINE);
     }
 
     #[test]
-    fn presets_round_trip_as_json() {
-        let presets = default_presets();
-        let json = serde_json::to_string(&presets).unwrap();
-        assert!(json.contains("\"orientation\":\"landscape\""));
-        let back: Vec<Preset> = serde_json::from_str(&json).unwrap();
-        assert_eq!(presets, back);
+    fn older_saved_layouts_still_load() {
+        // A preset as saved before shapes and names existed.
+        let old = r#"{"id":"talk-grid","name":"토크 그리드","orientation":"landscape",
+            "kind":"grid","slot_size":300.0,"gap":16.0,"margin":40.0,"aspect":{"w":1,"h":1}}"#;
+        let l: SlotLayout = serde_json::from_str(old).unwrap();
+        assert_eq!(l.kind, LayoutKind::Grid);
+        assert_eq!(l.shape, SlotShape::Rect);
+        assert!(l.names);
+        let back: SlotLayout = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(l, back);
     }
 }
