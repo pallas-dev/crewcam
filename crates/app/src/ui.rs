@@ -537,9 +537,16 @@ const FRAME_PAD: f32 = 16.0;
 /// Horizontal space the center column spends around the canvas.
 const CENTER_CHROME_W: f32 = BODY_PAD * 4.0 + CARD_PAD * 2.0 + FRAME_PAD * 2.0 + 2.0;
 /// Vertical space taken by everything except the canvas: top bar, status
-/// bar, paddings, the title row and the gap below it.
-const CENTER_CHROME_H: f32 =
-    57.0 + 34.0 + BODY_PAD * 2.0 + CARD_PAD * 2.0 + FRAME_PAD * 2.0 + 32.0 + 16.0;
+/// bar, paddings, the title row, the size bar and the gaps between them.
+const CENTER_CHROME_H: f32 = 57.0
+    + 34.0
+    + BODY_PAD * 2.0
+    + CARD_PAD * 2.0
+    + FRAME_PAD * 2.0
+    + 32.0
+    + 16.0
+    + CONTROL_H
+    + 16.0;
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1093,6 +1100,47 @@ impl Editor {
                             .children(slots),
                     ),
             )
+            .child(self.size_bar(t, cx))
+    }
+
+    /// Under the preview: slot size (auto, or −/+/typed) and the gap between slots.
+    fn size_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let label = |text: &'static str| {
+            div()
+                .flex_none()
+                .text_size(size::caption())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(t.text_sub))
+                .child(text)
+        };
+        div()
+            .h(px(CONTROL_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(label("슬롯 크기"))
+            .child(
+                chip(t, "size-auto", "자동", self.layout.auto_size)
+                    .tooltip(tip(
+                        "방송인 수에 맞춰 크기를 정해요. −·+나 숫자를 넣으면 직접 정해요",
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let on = !this.layout.auto_size;
+                        this.set_auto_size(on, cx)
+                    })),
+            )
+            .child(self.stepper(
+                t,
+                "size",
+                self.size_input.clone(),
+                10.0,
+                Self::nudge_size,
+                cx,
+            ))
+            .child(div().w(px(16.0)).flex_none())
+            .child(label("슬롯 간격"))
+            .child(self.stepper(t, "gap", self.gap_input.clone(), 4.0, Self::nudge_gap, cx))
     }
 
     fn inspector(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
@@ -1119,27 +1167,6 @@ impl Editor {
             }),
         );
 
-        let size_row = div()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .child(
-                chip(t, "size-auto", "자동", layout.auto_size)
-                    .tooltip(tip("방송인 수에 맞춰 크기를 정해요"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let on = !this.layout.auto_size;
-                        this.set_auto_size(on, cx)
-                    })),
-            )
-            .child(self.stepper(
-                t,
-                "size",
-                self.size_input.clone(),
-                10.0,
-                Self::nudge_size,
-                cx,
-            ));
-
         let body =
             div()
                 .id("inspector")
@@ -1152,24 +1179,6 @@ impl Editor {
                 .overflow_y_scroll()
                 .child(heading("레이아웃"))
                 .child(section("배치").child(board))
-                .child(
-                    section("슬롯 크기")
-                        .child(size_row)
-                        .when(layout.auto_size, |d| {
-                            d.child(hint(
-                            t,
-                            "방송인이 늘면 작아지고 줄면 커져요. −·+나 숫자를 넣으면 직접 정해요.",
-                        ))
-                        }),
-                )
-                .child(section("슬롯 간격").child(self.stepper(
-                    t,
-                    "gap",
-                    self.gap_input.clone(),
-                    4.0,
-                    Self::nudge_gap,
-                    cx,
-                )))
                 .child(
                     section("모양").child(
                         segmented(t).children(
@@ -1185,43 +1194,39 @@ impl Editor {
                         ),
                     ),
                 )
-                .child(
-                    section("슬롯 비율")
-                        .child(segmented(t).children(aspects.into_iter().enumerate().map(
-                            |(i, aspect)| {
-                                // A circle is always 1:1; the other ratios wait for rectangles.
-                                let locked = circle && aspect != Aspect::SQUARE;
-                                let on = if circle {
-                                    aspect == Aspect::SQUARE
-                                } else {
-                                    layout.aspect == aspect
-                                };
-                                segment(
-                                    t,
-                                    ("aspect", i),
-                                    None,
-                                    format!("{}:{}", aspect.w, aspect.h),
-                                    on,
+                .child(section("슬롯 비율").child(segmented(t).children(
+                    aspects.into_iter().enumerate().map(|(i, aspect)| {
+                        // A circle is always 1:1; the other ratios wait for rectangles.
+                        let locked = circle && aspect != Aspect::SQUARE;
+                        let on = if circle {
+                            aspect == Aspect::SQUARE
+                        } else {
+                            layout.aspect == aspect
+                        };
+                        segment(
+                            t,
+                            ("aspect", i),
+                            None,
+                            format!("{}:{}", aspect.w, aspect.h),
+                            on,
+                        )
+                        .flex_1()
+                        .px_0()
+                        .map(|d| {
+                            if locked {
+                                d.opacity(0.35)
+                                    .cursor_default()
+                                    .tooltip(tip("원형은 1:1만 쓸 수 있어요"))
+                            } else if circle {
+                                d
+                            } else {
+                                d.on_click(
+                                    cx.listener(move |this, _, _, cx| this.set_aspect(aspect, cx)),
                                 )
-                                .flex_1()
-                                .px_0()
-                                .map(|d| {
-                                    if locked {
-                                        d.opacity(0.35)
-                                            .cursor_default()
-                                            .tooltip(tip("원형은 1:1만 쓸 수 있어요"))
-                                    } else if circle {
-                                        d
-                                    } else {
-                                        d.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_aspect(aspect, cx)
-                                        }))
-                                    }
-                                })
-                            },
-                        )))
-                        .when(circle, |d| d.child(hint(t, "원형은 1:1로만 나가요."))),
-                )
+                            }
+                        })
+                    }),
+                )))
                 .child(
                     div()
                         .flex()
