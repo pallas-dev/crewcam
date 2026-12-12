@@ -35,10 +35,19 @@ const PREVIEW_POLL: Duration = Duration::from_millis(33);
 /// Where SOOP Live is installed from.
 pub const SOOP_SITE: &str = "https://www.sooplive.co.kr";
 
-/// SOOP Live's Grid launcher is running or can be found to start.
-fn soop_installed() -> bool {
-    use crewcam_source_soop::launcher;
-    launcher::launcher_listening() || launcher::find_launcher().is_some()
+/// Makes sure SOOP Live's Grid launcher is running, starting it if it is
+/// installed but not running. False only when it is not installed; a
+/// launcher that fails to come up is retried (and explained) by ingest.
+fn soop_ready() -> bool {
+    use crewcam_source_soop::{grid::GridError, launcher};
+    match launcher::ensure_launcher(Duration::from_secs(15)) {
+        Ok(_) => true,
+        Err(GridError::NotInstalled) => false,
+        Err(e) => {
+            eprintln!("SOOP Live: {e}");
+            true
+        }
+    }
 }
 
 /// What the UI shows about one source's video ingest.
@@ -888,14 +897,14 @@ impl Editor {
         self.changed(cx);
     }
 
-    /// Looks for SOOP Live off the UI thread and opens the install guide if
-    /// it is neither running nor installed. `again` is the guide's
-    /// 「다시 확인」: found closes the guide, not found says so.
+    /// Starts SOOP Live off the UI thread if it is installed but not
+    /// running, and opens the install guide if it is not installed. `again`
+    /// is the guide's 「다시 확인」: found closes the guide, not found says so.
     pub fn check_soop(&mut self, again: bool, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let missing = cx
                 .background_executor()
-                .spawn(async { !soop_installed() })
+                .spawn(async { !soop_ready() })
                 .await;
             this.update(cx, |this, cx| {
                 this.soop_missing = missing;
