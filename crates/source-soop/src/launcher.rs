@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 pub const LAUNCHER_EXE: &str = "SOOPLiveLauncher.exe";
 
 /// Where SOOP's installer page is, for "not installed" messages.
-pub const INSTALL_URL: &str = "https://www.sooplive.co.kr";
+pub const INSTALL_URL: &str = "https://www.sooplive.com";
 
 /// Pulls the executable path out of a registry command line such as
 /// `"C:\…\SOOPLiveLauncher.exe" "%1"`, `C:\…\Uninstall.exe` or

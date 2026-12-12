@@ -42,7 +42,7 @@ Phase 0 진행 중. 지금 동작하는 것:
 
 ```powershell
 # SOOP 조회만 따로 시험하기
-cargo run -p crewcam-source-soop --example lookup -- https://ch.sooplive.co.kr/<아이디>
+cargo run -p crewcam-source-soop --example lookup -- https://www.sooplive.com/station/<아이디>
 
 # 그리드 수신 시험 (SOOP Live/그리드가 설치돼 있어야 함). 여러 채널 동시, H.264 저장
 cargo run -p crewcam-source-soop --example grid_probe -- --secs 10 --out .\grid <아이디1> <아이디2>

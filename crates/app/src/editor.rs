@@ -32,9 +32,6 @@ use std::{
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
 /// How often previews are picked up from the ingest workers.
 const PREVIEW_POLL: Duration = Duration::from_millis(33);
-/// Where SOOP Live is installed from.
-pub const SOOP_SITE: &str = "https://www.sooplive.co.kr";
-
 /// Makes sure SOOP Live's Grid launcher is running, starting it if it is
 /// installed but not running. False only when it is not installed; a
 /// launcher that fails to come up is retried (and explained) by ingest.
@@ -178,7 +175,7 @@ impl Editor {
         let saved = state::load();
         let theme = Theme::resolve(saved.theme, window.appearance());
         let input = cx.new(|cx| {
-            let mut input = TextInput::new("ch.sooplive.co.kr/아이디 또는 아이디", theme, cx);
+            let mut input = TextInput::new("sooplive.com/station/아이디 또는 아이디", theme, cx);
             input.leading = Some(Icon::Search);
             input
         });
@@ -922,7 +919,7 @@ impl Editor {
     }
 
     pub fn open_soop_site(&mut self, cx: &mut Context<Self>) {
-        cx.open_url(SOOP_SITE);
+        cx.open_url(crewcam_source_soop::launcher::INSTALL_URL);
     }
 
     /// Opens the 「연동하기」 dialog from its button.

@@ -1769,7 +1769,7 @@ impl Editor {
                             ),
                             None => d.child(hint(
                                 t,
-                                "예: ch.sooplive.co.kr/아이디 또는 아이디만. Enter로 추가하고 이어서 더 넣을 수 있어요.",
+                                "예: www.sooplive.com/station/아이디 또는 아이디만. 예전 주소(ch.sooplive.co.kr/아이디)도 돼요. Enter로 추가하고 이어서 더 넣을 수 있어요.",
                             )),
                         }),
                 )
@@ -1854,7 +1854,7 @@ impl Editor {
                     icon_button(t, "rename-close", Icon::Close, "닫기 (Esc)")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_rename(cx))),
                 ))
-                .child(caption(t, format!("ch.sooplive.co.kr/{id}")))
+                .child(caption(t, format!("sooplive.com/station/{id}")))
                 .child(self.rename_input.clone())
                 .child(hint(
                     t,

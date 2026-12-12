@@ -100,7 +100,7 @@ pub enum GridError {
     )]
     LauncherUnavailable(String),
     #[error(
-        "SOOP 라이브 뷰어(그리드)가 설치돼 있지 않아요. sooplive.co.kr에서 설치한 뒤 다시 시도해 주세요"
+        "SOOP 라이브 뷰어(그리드)가 설치돼 있지 않아요. sooplive.com에서 설치한 뒤 다시 시도해 주세요"
     )]
     NotInstalled,
     #[error("그리드 에이전트 연결 실패: {0}")]
