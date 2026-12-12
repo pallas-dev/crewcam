@@ -6,13 +6,12 @@
 
 use crate::{
     assets::{Icon, LOGO, icon},
-    editor::{Editor, IngestView, Link, PickMode, REFRESH_EVERY, SourceStatus},
-    ingest::{FaceState, IngestState, PersonState},
+    editor::{Editor, IngestView, Link, REFRESH_EVERY, SourceStatus},
+    ingest::{FaceState, IngestState},
     state::{FaceSize, Faces},
     text_input::TextInput,
     theme::{Theme, ThemeMode, font, size},
 };
-use crewcam_face::SAME_PERSON;
 use crewcam_layout::{
     Aspect, CANVAS, LayoutKind, NoFace, SlotShape, compute,
     order::{self, DropAction, SortMode},
@@ -503,17 +502,14 @@ fn describe_ingest(view: &IngestView, region: bool) -> String {
                 Some(false) => " · CDN",
                 None => "",
             };
-            let face = match (&view.stats.person, &view.stats.face) {
-                (_, FaceState::Fixed) => "구역 고정 · ".into(),
-                (_, FaceState::Off | FaceState::Starting) => String::new(),
-                (PersonState::Matched(s), _) => format!("우선 얼굴 {:.0}% · ", s * 100.0),
-                (PersonState::Searching, _) => "우선 얼굴 안 보임 · ".into(),
-                (PersonState::Unavailable(_), _) => "얼굴 인식 불가 · ".into(),
-                (PersonState::Auto, FaceState::Found) if region => "구역 얼굴 추적 · ".into(),
-                (PersonState::Auto, FaceState::NotFound) if region => "구역에 얼굴 없음 · ".into(),
-                (PersonState::Auto, FaceState::Found) => "얼굴 추적 · ".into(),
-                (PersonState::Auto, FaceState::NotFound) => "얼굴 없음 · ".into(),
-                (PersonState::Auto, FaceState::Unavailable(_)) => "얼굴 감지 불가 · ".into(),
+            let face = match &view.stats.face {
+                FaceState::Fixed => "구역 고정 · ",
+                FaceState::Off | FaceState::Starting => "",
+                FaceState::Found if region => "구역 얼굴 추적 · ",
+                FaceState::NotFound if region => "구역에 얼굴 없음 · ",
+                FaceState::Found => "얼굴 추적 · ",
+                FaceState::NotFound => "얼굴 없음 · ",
+                FaceState::Unavailable(_) => "얼굴 감지 불가 · ",
             };
             format!(
                 "{face}{:.0}fps · {:.1}Mbps{route}",
@@ -694,7 +690,6 @@ impl Editor {
                 s.id.clone(),
             );
             let (accent, hover_bg) = (t.accent, t.fill);
-            let has_face = self.has_target(&s.id) || has_region;
 
             div()
                 .id(("row", i))
@@ -774,13 +769,13 @@ impl Editor {
                                 t,
                                 ("face", i),
                                 Icon::FaceScan,
-                                if has_face {
-                                    "우선 얼굴·구역 정해짐 (눌러서 바꾸기)"
+                                if has_region {
+                                    "우선 구역 정해짐 (눌러서 바꾸기)"
                                 } else {
-                                    "우선 얼굴·구역 정하기 (여러 명이 나올 때)"
+                                    "우선 구역 정하기 (여러 명이 나올 때)"
                                 },
                             )
-                            .when(has_face, |d| d.bg(rgb(t.accent_weak)))
+                            .when(has_region, |d| d.bg(rgb(t.accent_weak)))
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.select(&face_id, cx);
@@ -1403,8 +1398,8 @@ impl Editor {
     }
 
     /// Dialog over everything: a captured frame of the source with its faces
-    /// boxed. Clicking one makes that person the one to follow; on the region
-    /// tab, dragging a box limits following to faces inside it.
+    /// boxed. Dragging a box (or clicking a face) sets the priority region:
+    /// only faces inside it are followed.
     fn picker_overlay(&self, t: &Theme, vw: f32, vh: f32, cx: &mut Context<Self>) -> Div {
         let Some(picker) = &self.picker else {
             return div();
@@ -1414,8 +1409,6 @@ impl Editor {
             .iter()
             .find(|s| s.id == picker.id)
             .map_or(picker.id.clone(), |s| s.name.clone());
-        let picked = self.has_target(&picker.id);
-        let region_mode = picker.mode == PickMode::Region;
         // The box being dragged, else the saved one.
         let region = match picker.drag {
             Some((a, b)) => Some([
@@ -1438,16 +1431,6 @@ impl Editor {
             .map_or(16.0 / 9.0, |v| v.width as f32 / v.height.max(1) as f32);
         let fw = max_w.min(max_h * aspect);
         let fh = fw / aspect;
-        let accent = t.accent;
-        // Only the best match is the one being followed.
-        let current_ix = picker.view.as_ref().and_then(|v| {
-            v.faces
-                .iter()
-                .enumerate()
-                .filter_map(|(i, f)| f.similarity.filter(|&s| s >= SAME_PERSON).map(|s| (i, s)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map(|(i, _)| i)
-        });
         let bounds = picker.bounds.clone();
 
         let frame = div()
@@ -1474,54 +1457,27 @@ impl Editor {
                 )),
                 Some(view) => d
                     .child(img(view.image.clone()).absolute().size_full())
-                    .children(view.faces.iter().enumerate().map(|(i, f)| {
-                        let usable = f.embedding.is_some() && !region_mode;
-                        let current = current_ix == Some(i);
-                        let color = if current { t.accent } else { 0xFFFFFF };
+                    // Faces the region keeps are drawn in the accent colour.
+                    .children(view.faces.iter().map(|f| {
+                        let (cx_, cy_) = f.center();
+                        let followed = region.is_none_or(|[x, y, w, h]| {
+                            cx_ >= x && cx_ <= x + w && cy_ >= y && cy_ <= y + h
+                        });
                         div()
-                            .id(("face", i))
                             .absolute()
-                            .left(px(f.rect.x * fw))
-                            .top(px(f.rect.y * fh))
-                            .w(px(f.rect.w * fw))
-                            .h(px(f.rect.h * fh))
+                            .left(px(f.x * fw))
+                            .top(px(f.y * fh))
+                            .w(px(f.w * fw))
+                            .h(px(f.h * fh))
                             .rounded(px(8.0))
                             .border_2()
-                            .border_color(rgb(color))
-                            .when(!usable, |d| d.border_dashed().opacity(0.6))
-                            .when(usable, |d| {
-                                d.cursor_pointer()
-                                    .hover(move |s| {
-                                        s.border_color(rgb(accent)).bg(rgba((accent << 8) | 0x33))
-                                    })
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.pick_face(i, cx)),
-                                    )
-                                    .tooltip(tip("이 얼굴을 우선으로"))
+                            .map(|d| {
+                                if followed {
+                                    d.border_color(rgb(t.accent))
+                                } else {
+                                    d.border_color(rgb(0xFFFFFF)).border_dashed().opacity(0.6)
+                                }
                             })
-                            .when(!usable && !region_mode, |d| {
-                                d.tooltip(tip("이 얼굴은 알아볼 수 없어요 (작거나 가려졌거나 버추얼 얼굴). 버추얼은 「우선 구역」을 쓰세요"))
-                            })
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(-2.0))
-                                    .top(px(-22.0))
-                                    .h(px(20.0))
-                                    .px(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.0))
-                                    .bg(rgb(color))
-                                    .text_color(rgb(if current { t.on_accent } else { 0x191F28 }))
-                                    .text_size(size::tiny())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if current {
-                                        format!("{} · 우선 얼굴", i + 1)
-                                    } else {
-                                        (i + 1).to_string()
-                                    }),
-                            )
                     })),
             })
             .when_some(region, |d, [x, y, w, h]| {
@@ -1556,8 +1512,8 @@ impl Editor {
                         ),
                 )
             })
-            // Region tab: the whole frame is a drawing surface.
-            .when(region_mode && picker.view.is_some(), |d| {
+            // The whole frame is a drawing surface.
+            .when(picker.view.is_some(), |d| {
                 d.cursor_crosshair()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1580,34 +1536,13 @@ impl Editor {
 
         let message: Option<(String, bool)> = match (&picker.error, &picker.view) {
             (Some(e), _) => Some((e.to_string(), true)),
-            (None, Some(v)) if v.error.is_some() && !region_mode => Some((
-                format!(
-                    "얼굴 인식을 쓸 수 없어요: {}",
-                    v.error.clone().unwrap_or_default()
-                ),
-                true,
-            )),
-            (None, Some(v)) if v.faces.is_empty() && !region_mode => Some((
-                "얼굴을 찾지 못했어요. 버추얼이면 「얼굴 종류」를 버추얼로 바꾸고, 아니면 다시 캡처하거나 「우선 구역」으로 찾을 곳을 정해 보세요."
+            (None, Some(v)) if v.faces.is_empty() && !fixed => Some((
+                "얼굴을 찾지 못했어요. 버추얼이면 「얼굴 종류」를 버추얼로 바꾸거나, 아바타를 감싸게 구역을 그리고 「구역 그대로 보여주기」를 켜 보세요."
                     .into(),
                 false,
             )),
             _ => None,
         };
-
-        let tabs = segmented(t).w(px(260.0)).children(
-            [
-                (PickMode::Face, "우선 얼굴"),
-                (PickMode::Region, "우선 구역"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (mode, label))| {
-                segment(t, ("pick-mode", i), None, label, picker.mode == mode)
-                    .flex_1()
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_pick_mode(mode, cx)))
-            }),
-        );
 
         let id = picker.id.clone();
         // For broadcasters the detector cannot see, e.g. VTuber avatars.
@@ -1648,22 +1583,12 @@ impl Editor {
             .gap_2()
             .child(div().flex_1().min_w_0().child(hint(
                 t,
-                if region_mode {
-                    "따라갈 사람이 있는 곳을 끌어서 상자로 정하세요. 그 안의 얼굴만 더 자세히 찾아 따라가고, 밖의 얼굴은 쓰지 않아요. 버추얼이면 아바타를 감싸게 그려요."
-                } else {
-                    "먼저 보여줄 사람의 얼굴을 누르세요. 그 사람이 보이면 그 얼굴을, 안 보이면 다른 얼굴을 따라가요."
-                },
+                "따라갈 사람이 있는 곳을 끌어서 상자로 정하거나, 얼굴을 누르면 그 둘레로 잡혀요. 구역 안의 얼굴만 더 자세히 찾아 따라가요. 구역이 없으면 가장 큰 얼굴을 따라가요.",
             )))
-            .when(region_mode && has_region, |d| {
+            .when(has_region, |d| {
                 let id = id.clone();
                 d.child(plain_button(t, "region-clear", "구역 지우기").on_click(
                     cx.listener(move |this, _, _, cx| this.clear_region(&id, cx)),
-                ))
-            })
-            .when(!region_mode && picked, |d| {
-                let id = id.clone();
-                d.child(plain_button(t, "picker-auto", "우선 얼굴 해제").on_click(
-                    cx.listener(move |this, _, _, cx| this.clear_target(&id, cx)),
                 ))
             })
             .child(
@@ -1680,12 +1605,12 @@ impl Editor {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon(Icon::Users, px(22.0), t.text))
+                        .child(icon(Icon::FaceScan, px(22.0), t.text))
                         .child(
                             div()
                                 .text_size(size::title())
                                 .font_weight(FontWeight::BOLD)
-                                .child("우선 얼굴 · 구역"),
+                                .child("우선 구역"),
                         )
                         .child(caption(t, name))
                         .child(div().flex_1())
@@ -1699,8 +1624,6 @@ impl Editor {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(tabs)
-                        .child(div().flex_1())
                         .child(caption(t, "얼굴 종류"))
                         .child(segmented(t).children(Faces::ALL.into_iter().enumerate().map(
                             |(i, faces)| {
@@ -1720,7 +1643,7 @@ impl Editor {
                         ))),
                 )
                 .child(frame)
-                .when(region_mode && has_region, |d| d.child(fixed_row))
+                .when(has_region, |d| d.child(fixed_row))
                 .when_some(message, |d, (text, error)| {
                     d.child(
                         div()

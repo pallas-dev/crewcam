@@ -29,8 +29,6 @@ pub struct Saved {
     pub face_size: FaceSize,
     /// Publish the composited canvas as a Spout2 sender for OBS.
     pub spout: bool,
-    /// Picked person per source: their face feature (SFace, 128 numbers).
-    pub targets: HashMap<String, Vec<f32>>,
     /// Priority region per source: x, y, w, h normalized to its video frame.
     pub regions: HashMap<String, [f32; 4]>,
     /// Sources whose region is shown as is, without looking for faces.
@@ -53,7 +51,6 @@ impl Default for Saved {
             face_follow: true,
             face_size: FaceSize::Medium,
             spout: true,
-            targets: HashMap::new(),
             regions: HashMap::new(),
             fixed: HashSet::new(),
             faces: HashMap::new(),

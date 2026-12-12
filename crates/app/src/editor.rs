@@ -2,13 +2,13 @@
 
 use crate::{
     assets::Icon,
-    ingest::{FaceState, Ingest, IngestState, SnapshotFace, Stats},
+    ingest::{FaceState, Ingest, IngestState, Stats},
     state::{self, FaceSize, Faces, Saved},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
 };
 use crewcam_decode::PreviewFrame;
-use crewcam_face::{Embedding, Rect as FaceRect};
+use crewcam_face::Rect as FaceRect;
 use crewcam_layout::{
     Aspect, CANVAS, GAP_RANGE, LayoutKind, NoFace, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
     order::{self, DropAction, SortMode, Source},
@@ -75,22 +75,13 @@ impl SourceStatus {
     }
 }
 
-/// What the picker's frame does with the pointer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PickMode {
-    /// Click a face to follow that person first.
-    Face,
-    /// Drag a box: only faces inside it are followed.
-    Region,
-}
-
-/// The “pick a person” dialog for one source.
+/// The priority region dialog for one source: drag a box on a captured
+/// frame (or click a face) and only faces inside it are followed.
 pub struct Picker {
     pub id: String,
     /// The captured frame, once it arrives.
     pub view: Option<PickerView>,
     pub error: Option<SharedString>,
-    pub mode: PickMode,
     /// Box being dragged: where it started and where the pointer is, normalized.
     pub drag: Option<((f32, f32), (f32, f32))>,
     /// Where the frame was drawn, to turn pointer positions into frame ones.
@@ -108,9 +99,8 @@ pub struct PickerView {
     pub image: Arc<RenderImage>,
     pub width: u32,
     pub height: u32,
-    pub faces: Vec<SnapshotFace>,
-    /// Why faces could not be told apart, if so.
-    pub error: Option<String>,
+    /// Faces found in the frame, normalized.
+    pub faces: Vec<FaceRect>,
 }
 
 pub struct Editor {
@@ -145,8 +135,6 @@ pub struct Editor {
     pub spout: bool,
     /// What the Spout2 output last reported; `None` without a GPU device.
     pub output_state: Option<OutputState>,
-    /// Picked person per source (face feature).
-    targets: HashMap<String, Vec<f32>>,
     /// Priority region per source.
     regions: HashMap<String, [f32; 4]>,
     /// Sources whose region is shown as is.
@@ -154,8 +142,6 @@ pub struct Editor {
     /// Kind of faces looked for per source (real people when missing).
     faces: HashMap<String, Faces>,
     pub picker: Option<Picker>,
-    /// Tab for the next picker opened.
-    picker_mode: Option<PickMode>,
     pub previews: HashMap<String, Preview>,
     pub ingest_views: HashMap<String, IngestView>,
     ingest: Ingest,
@@ -263,12 +249,10 @@ impl Editor {
             face_size: saved.face_size,
             spout: saved.spout,
             output_state: None,
-            targets: saved.targets,
             regions: saved.regions,
             fixed: saved.fixed,
             faces: saved.faces,
             picker: None,
-            picker_mode: None,
             previews: HashMap::new(),
             ingest_views: HashMap::new(),
             ingest: Ingest::new(),
@@ -276,11 +260,6 @@ impl Editor {
             client: SoopClient::new(),
             _subscriptions: subscriptions,
         };
-        for (id, v) in &editor.targets {
-            editor
-                .ingest
-                .set_target(id, Embedding::normalized(v.clone()));
-        }
         for (id, r) in &editor.regions {
             editor.ingest.set_region(id, Some(face_rect(*r)));
         }
@@ -317,7 +296,6 @@ impl Editor {
             face_follow: self.face_follow,
             face_size: self.face_size,
             spout: self.spout,
-            targets: self.targets.clone(),
             regions: self.regions.clone(),
             fixed: self.fixed.clone(),
             faces: self.faces.clone(),
@@ -425,13 +403,9 @@ impl Editor {
         self.changed(cx);
     }
 
-    // ---- picking a person ---------------------------------------------------
+    // ---- priority region ------------------------------------------------------
 
-    pub fn has_target(&self, id: &str) -> bool {
-        self.targets.contains_key(id)
-    }
-
-    /// Opens the picker for `id` and captures a frame to pick from.
+    /// Opens the region picker for `id` and captures a frame to draw on.
     pub fn open_picker(&mut self, id: &str, cx: &mut Context<Self>) {
         self.close_picker(cx);
         let error = (!self.ingest.request_snapshot(id))
@@ -440,8 +414,6 @@ impl Editor {
             id: id.to_string(),
             view: None,
             error,
-            // A recapture stays on the tab it was on.
-            mode: self.picker_mode.take().unwrap_or(PickMode::Face),
             drag: None,
             bounds: Rc::default(),
         });
@@ -452,7 +424,6 @@ impl Editor {
     pub fn recapture(&mut self, cx: &mut Context<Self>) {
         if let Some(p) = &self.picker {
             let id = p.id.clone();
-            self.picker_mode = Some(p.mode);
             self.open_picker(&id, cx);
         }
     }
@@ -463,16 +434,6 @@ impl Editor {
         }
         cx.notify();
     }
-
-    pub fn set_pick_mode(&mut self, mode: PickMode, cx: &mut Context<Self>) {
-        if let Some(p) = &mut self.picker {
-            p.mode = mode;
-            p.drag = None;
-        }
-        cx.notify();
-    }
-
-    // ---- priority region ------------------------------------------------------
 
     pub fn region(&self, id: &str) -> Option<[f32; 4]> {
         self.regions.get(id).copied()
@@ -512,6 +473,7 @@ impl Editor {
     }
 
     /// Ends a drag: a box big enough becomes the source's priority region.
+    /// A click on a found face makes a region around that face instead.
     pub fn region_up(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let end = self.frame_point(pos);
         let Some(picker) = &mut self.picker else {
@@ -528,10 +490,19 @@ impl Editor {
             (a.1 - b.1).abs(),
         ];
         let id = picker.id.clone();
-        if rect[2] < 0.03 || rect[3] < 0.03 {
+        let clicked = picker.view.as_ref().and_then(|v| {
+            v.faces
+                .iter()
+                .find(|f| (f.x..=f.x + f.w).contains(&b.0) && (f.y..=f.y + f.h).contains(&b.1))
+        });
+        let rect = if rect[2] >= 0.03 && rect[3] >= 0.03 {
+            rect
+        } else if let Some(face) = clicked {
+            around_face(*face)
+        } else {
             cx.notify();
             return;
-        }
+        };
         self.regions.insert(id.clone(), rect);
         self.ingest.set_region(&id, Some(face_rect(rect)));
         // A region only matters while following faces.
@@ -582,34 +553,6 @@ impl Editor {
         self.changed(cx);
     }
 
-    /// Follows face `ix` of the picker snapshot from now on.
-    pub fn pick_face(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(picker) = &self.picker else { return };
-        let Some(embedding) = picker
-            .view
-            .as_ref()
-            .and_then(|v| v.faces.get(ix))
-            .and_then(|f| f.embedding.clone())
-        else {
-            return;
-        };
-        let id = picker.id.clone();
-        self.targets.insert(id.clone(), embedding.0.clone());
-        self.ingest.set_target(&id, Some(embedding));
-        // Following a person needs face following.
-        self.face_follow = true;
-        self.close_picker(cx);
-        self.changed(cx);
-    }
-
-    /// Back to following whoever is biggest in `id`.
-    pub fn clear_target(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.targets.remove(id);
-        self.ingest.set_target(id, None);
-        self.close_picker(cx);
-        self.changed(cx);
-    }
-
     /// Picks up the picker snapshot once the worker has made it.
     fn poll_picker(&mut self) -> bool {
         let Some(picker) = &mut self.picker else {
@@ -634,7 +577,6 @@ impl Editor {
             width,
             height,
             faces: snapshot.faces,
-            error: snapshot.error,
         });
         true
     }
@@ -880,7 +822,6 @@ impl Editor {
     pub fn remove_source(&mut self, id: &str, cx: &mut Context<Self>) {
         self.sources.retain(|s| s.id != id);
         self.status.remove(id);
-        self.targets.remove(id);
         self.regions.remove(id);
         self.ingest.set_region(id, None);
         self.fixed.remove(id);
@@ -890,7 +831,6 @@ impl Editor {
         if self.renaming.as_deref() == Some(id) {
             self.renaming = None;
         }
-        self.ingest.set_target(id, None);
         if self.selected.as_deref() == Some(id) {
             self.selected = None;
         }
@@ -1116,9 +1056,48 @@ fn face_rect([x, y, w, h]: [f32; 4]) -> FaceRect {
     FaceRect { x, y, w, h }
 }
 
+/// A priority region for a clicked face: room for the head moving about and
+/// the shoulders below, kept inside the frame.
+fn around_face(face: FaceRect) -> [f32; 4] {
+    let (cx, cy) = face.center();
+    let w = (face.w * 3.0).min(1.0);
+    let h = (face.h * 3.5).min(1.0);
+    // Two fifths above the face centre, the rest below it.
+    let x = (cx - w / 2.0).clamp(0.0, 1.0 - w);
+    let y = (cy - h * 0.4).clamp(0.0, 1.0 - h);
+    [x, y, w, h]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_px;
+    use super::{FaceRect, around_face, parse_px};
+
+    #[test]
+    fn a_clicked_face_gets_a_region_with_room_around_it() {
+        let face = FaceRect {
+            x: 0.45,
+            y: 0.2,
+            w: 0.1,
+            h: 0.1,
+        };
+        let [x, y, w, h] = around_face(face);
+        assert!((w - 0.3).abs() < 1e-6 && (h - 0.35).abs() < 1e-6);
+        assert!(
+            x < face.x && x + w > face.x + face.w,
+            "covers the face across"
+        );
+        assert!(
+            y < face.y && y + h > face.y + face.h * 2.0,
+            "and the shoulders"
+        );
+        // Near an edge it slides in instead of leaving the frame.
+        let [x, y, w, h] = around_face(FaceRect {
+            x: 0.95,
+            y: 0.9,
+            ..face
+        });
+        assert!(x >= 0.0 && x + w <= 1.0 + 1e-6 && y + h <= 1.0 + 1e-6);
+    }
 
     #[test]
     fn typed_numbers() {

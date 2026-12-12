@@ -23,8 +23,7 @@ Phase 0 진행 중. 지금 동작하는 것:
 - **그리드 수신** (`grid`, `media`): SOOP 그리드 에이전트로 1080p60 H.264 원본 수신. 1440p 방송은 1080p 화질을 자동으로 고르고, 여러 채널 동시 수신 지원 (5채널 확인)
 - **GPU 디코딩** (`crates/decode`): Media Foundation H.264 + D3D11(DXVA) 하드웨어 디코딩, 미리보기용 축소 BGRA 변환. GPU가 안 되면 소프트웨어로 대체
 - **얼굴 맞춤** (`crates/face`): YuNet 얼굴 감지(OpenCV Zoo, MIT, 230KB 모델 내장)를 Windows 내장 ONNX 런타임(WinML)으로 실행. 추가 DLL·모델 다운로드 없음. 한 사람을 골라 따라가며 흔들림 없이(데드존 + 부드러운 이동) 슬롯 비율에 맞춰 상반신으로 자르고, 얼굴이 몇 초 동안 없으면 그 슬롯을 출력에서 숨기거나(자리는 그대로) 검은 화면으로 내보냄(설정에서 선택). 얼굴이 다시 보이면 바로 돌아옴. WinML을 못 쓰면 Windows 내장 FaceDetector로 대체
-- **버추얼 얼굴** (`anime`): 버추얼 아바타처럼 그림체 얼굴은 YuNet이 거의 못 찾으므로, 방송마다 「얼굴 종류」를 사람 / 버추얼 / 둘 다 중에서 고름(우선 얼굴 창 오른쪽 위). 버추얼은 deepghs `face_detect_v1.4_n`(MIT, 12MB 내장, YOLOv8 계열)을 WinML로 실행. 감지 1회 약 90ms(릴리스, CPU 1스레드)라 켠 방송만 CPU를 더 씀. 그림체 얼굴은 특징점이 없어 우선 얼굴로는 못 고르니 우선 구역을 씀
-- **우선 얼굴** (`identity`): 한 방송에 여러 명이 나오면 방송 화면을 캡처해 먼저 보여줄 사람의 얼굴을 고름. SFace(OpenCV Zoo, Apache 2.0) 얼굴 특징으로 그 사람이 보이면 그 얼굴을, 안 보이면 다른 얼굴을 따라감. 저장돼 다음 실행에도 유지
+- **버추얼 얼굴** (`anime`): 버추얼 아바타처럼 그림체 얼굴은 YuNet이 거의 못 찾으므로, 방송마다 「얼굴 종류」를 사람 / 버추얼 / 둘 다 중에서 고름(우선 구역 창 위쪽). 버추얼은 deepghs `face_detect_v1.4_n`(MIT, 12MB 내장, YOLOv8 계열)을 WinML로 실행. 감지 1회 약 90ms(릴리스, CPU 1스레드)라 켠 방송만 CPU를 더 씀. 여러 명 중 한 명만 보이려면 우선 구역을 씀
 - **Spout2 출력** (`crates/output`): 모든 슬롯의 얼굴 크롭을 GPU에서 1920×1080 투명 캔버스 하나로 합성해 Spout2 송출자 `crewcam-main`으로 최대 60fps 송출. 프레임이 고르지 않게 도착해도 끊기지 않도록 0.2초 지터 버퍼를 두고 pts 시간표대로 내보냄(OBS 화면은 그만큼 늦음). 디코딩된 프레임을 CPU로 내리지 않음. OBS에서 「Spout2 Capture」로 받음. 「시작」/「중지」로 켜고 끄며, 끄거나 종료하면 송출자 목록에서 바로 빠짐. 슬롯은 사각형/원형(가장자리 안티에일리어싱), 방송인 이름은 흰 글씨+외곽선으로 직접 그려 넣음(Direct2D/DirectWrite). 투명 배경이 OBS에 그대로 보이려면 Spout2 Capture의 **Composite mode를 Default**로 바꿔야 함(기본값 Opaque는 배경이 검게 나옴)
 - **SOOP 런처 자동 실행**: 그리드 런처(`SOOPLiveLauncher.exe`)가 꺼져 있으면 레지스트리(시작프로그램·설치 정보·`sooplive://`)와 기본 설치 경로에서 찾아 자동으로 실행. `CREWCAM_SOOP_LAUNCHER`로 경로 지정 가능
 - GPUI 에디터 (`crates/app`):
@@ -33,7 +32,7 @@ Phase 0 진행 중. 지금 동작하는 것:
   - 미리보기, 드래그로 순서 변경. 오른쪽 패널에서 배치(3×3: 네 모서리·상단·하단·좌측·우측, 가운데는 그리드), 모양(사각형/원형), 슬롯 비율(원형은 1:1만), 이름 표시를 고름. 슬롯 크기(자동 또는 −·+·숫자 입력)와 슬롯 간격은 출력 화면 아래에 고정. 「자동」은 방송인 수에 맞춰 한 줄에 들어가는 가장 큰 크기(가장자리에서 300px 이내, 모서리는 절반 너비)를 고름. 출력은 항상 가로 1920×1080
   - **실제 영상 미리보기**: LIVE 소스를 자동으로 받아 슬롯에 표시(약 15fps). 헤더의 「시작」으로 수신과 OBS 송출을 함께 시작하고 「중지」로 멈춤. 오른쪽 아래에 고정된 「연동하기」에서 연결 방법(Spout2 / 웹 브라우저 소스 — 웹은 아직 준비 중)을 골라 단계별 안내를 봄. 시작할 때도 이 안내가 뜸(「시작할 때 다시 보지 않기」 가능). 끊기면 자동 재연결
   - **얼굴 맞춤 설정**: 오른쪽 패널에서 켜기/끄기, 얼굴 크기(작게/보통/크게), 얼굴이 없을 때(숨기기/검은 화면). 소스 목록에 「얼굴 추적」/「얼굴 없음」 표시. 얼굴이 없는 슬롯은 미리보기에 점선(숨김) 또는 검은 원(검은 화면)으로 표시
-  - **우선 얼굴 · 구역**: 소스 줄의 얼굴 버튼 → 캡처 화면. 「우선 얼굴」 탭에서 얼굴 클릭(「우선 얼굴 해제」로 되돌림), 「우선 구역」 탭에서 상자를 끌어 그리면 그 안의 얼굴만 따라감. 구역은 원본 해상도로 잘라 최대 2배 키워 한 번 더 찾으므로 작은 얼굴도 잘 잡힘. 구역에 얼굴이 없으면 「얼굴이 없을 때」 설정(숨기기/검은 화면)대로 나감. 버추얼(아바타)처럼 얼굴 인식이 안 되는 방송은 구역을 그린 뒤 「얼굴을 찾지 않고 구역 그대로 보여주기」를 켜면 그 구역을 슬롯 모양에 맞춰 늘 그대로 내보냄(소스 줄에 「구역 고정」)
+  - **우선 구역**: 한 방송에 여러 명이 나올 때 소스 줄의 얼굴 버튼 → 캡처 화면에서 따라갈 사람이 있는 곳을 상자로 끌어 그리거나 얼굴을 누르면(그 얼굴 둘레로 상반신 크기 구역) 그 안의 얼굴만 따라감. 구역 안 얼굴은 파란 상자, 밖은 점선. 구역이 없으면 가장 큰 얼굴을 따라감. 구역은 원본 해상도로 잘라 최대 2배 키워 한 번 더 찾으므로 작은 얼굴도 잘 잡힘. 구역에 얼굴이 없으면 「얼굴이 없을 때」 설정(숨기기/검은 화면)대로 나감. 버추얼(아바타)처럼 얼굴 인식이 안 되는 방송은 구역을 그린 뒤 「얼굴을 찾지 않고 구역 그대로 보여주기」를 켜면 그 구역을 슬롯 모양에 맞춰 늘 그대로 내보냄(소스 줄에 「구역 고정」)
   - 라이트 / 다크 / 시스템 테마 (토스 디자인 시스템 스타일: 토스 블루, 그레이 스케일, 둥근 카드)
   - 자체 제작 SVG 아이콘·로고 (`crates/app/assets`, 24px 그리드 아웃라인, 바이너리에 내장)
   - 소스·레이아웃·테마를 `%APPDATA%\crewcam\state.json`에 저장 (`CREWCAM_STATE`로 경로 변경 가능). 같은 PC에서 두 개를 띄울 때는 `CREWCAM_SPOUT_NAME`으로 송출자 이름을 바꿀 수 있음
@@ -55,9 +54,6 @@ cargo run -p crewcam-decode --example grid_decode -- <아이디> 6 .\frame.png
 
 # 얼굴 감지 시험. 10초 받고 얼굴 표시한 전체 화면과 1:1 크롭을 PNG로 저장, 감지 시간 출력
 cargo run -p crewcam-face --release --example face_probe -- <아이디> 10 . 1.0
-
-# 인물 구별 시험. 채널마다 얼굴 특징을 뽑아 서로 얼마나 닮았는지 표로 출력 (CROPS=폴더 로 정렬된 얼굴 저장)
-cargo run -p crewcam-face --release --example face_id_probe -- <아이디1> <아이디2> --secs 20
 
 # Spout2 시험: 테스트 패턴 송출 / crewcam-main 수신해서 fps 측정·PNG 저장
 cargo run -p crewcam-output --example spout_pattern -- 30 circle   # 30초, 원형 슬롯 + 이름 (SPOUT_NAME=이름 으로 송출자 이름 변경)
@@ -90,7 +86,7 @@ crates/
   layout/       슬롯 배치 계산, 소스 정렬 (UI·플랫폼 무관, 단위 테스트)
   source-soop/  SOOP URL 파싱, 라이브 조회, 그리드 에이전트 수신, 프레임/H.264 파싱
   decode/       H.264 하드웨어 디코딩 (Media Foundation + D3D11), NV12 → BGRA 축소
-  face/         얼굴 감지 (YuNet on WinML, 버추얼 얼굴 deepghs YOLO, Windows FaceDetector 대체), 인물 구별 (SFace), 얼굴 따라가기 크롭 계산
+  face/         얼굴 감지 (YuNet on WinML, 버추얼 얼굴 deepghs YOLO, Windows FaceDetector 대체), 얼굴 따라가기 크롭 계산
   output/       GPU 합성 (NV12 → RGB 셰이더, 크롭·배치), Spout2 송출자
   app/          GPUI 에디터, 소스별 수신 스레드(ingest)
 ```
@@ -102,5 +98,4 @@ crewcam은 [MIT](LICENSE-MIT) 또는 [Apache-2.0](LICENSE-APACHE) 중 골라 쓸
 ## 함께 배포하는 서드파티 자료
 
 - `crates/face/models/face_detection_yunet_2023mar.onnx`: [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), Copyright (c) 2020 Shiqi Yu, MIT License (`crates/face/models/LICENSE-yunet`)
-- `crates/face/models/face_recognition_sface_2021dec.onnx`: [SFace](https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface), OpenCV Zoo, Apache License 2.0 (`crates/face/models/LICENSE-sface`)
 - `crates/face/models/anime_face_detect_v1.4_n.onnx`: [deepghs/anime_face_detection](https://huggingface.co/deepghs/anime_face_detection) `face_detect_v1.4_n`, MIT License (`crates/face/models/LICENSE-anime-face`). Ultralytics YOLOv8로 학습된 것으로 보이며, Ultralytics 코드는 AGPL-3.0이므로 상업 배포 전에는 확인 필요

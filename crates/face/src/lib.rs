@@ -14,16 +14,12 @@
 mod anime;
 #[cfg(windows)]
 mod detect;
-#[cfg(windows)]
-mod identity;
 mod track;
 #[cfg(windows)]
 mod winml;
 #[cfg(windows)]
 mod yunet;
 
-#[cfg(windows)]
-pub use identity::{Embedder, aligned_crop};
 use thiserror::Error;
 pub use track::{Framing, Tracker};
 
@@ -68,37 +64,8 @@ pub struct Face {
     pub rect: Rect,
     pub score: f32,
     /// Eyes, nose tip and mouth corners (YuNet order), if the detector
-    /// gives them. Needed for [`Embedder`].
+    /// gives them.
     pub landmarks: Option<[[f32; 2]; 5]>,
-}
-
-/// Identity feature of a face (unit length). Higher [`similarity`](Self::similarity)
-/// means more alike; at [`SAME_PERSON`] and above it is probably the same person.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Embedding(pub Vec<f32>);
-
-/// Cosine similarity from which two faces count as the same person (OpenCV's
-/// SFace threshold).
-pub const SAME_PERSON: f32 = 0.363;
-
-impl Embedding {
-    /// Scales `v` to unit length; `None` for a zero vector.
-    pub fn normalized(mut v: Vec<f32>) -> Option<Self> {
-        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm.is_nan() || norm <= 1e-6 {
-            return None;
-        }
-        v.iter_mut().for_each(|x| *x /= norm);
-        Some(Self(v))
-    }
-
-    /// Cosine similarity, -1..1.
-    pub fn similarity(&self, other: &Embedding) -> f32 {
-        if self.0.len() != other.0.len() {
-            return -1.0;
-        }
-        self.0.iter().zip(&other.0).map(|(a, b)| a * b).sum()
-    }
 }
 
 /// Real and anime faces together, largest first. Where both found the same
@@ -229,7 +196,7 @@ impl FaceDetector {
     }
 
     /// Faces of `kind` in `image`, largest first. Anime faces come without
-    /// landmarks, so they cannot be identified. If the anime model cannot
+    /// landmarks. If the anime model cannot
     /// load, its error is returned (for [`FaceKind::Both`], only when the
     /// real-face pass finds nothing either).
     pub fn detect_kind(&mut self, image: &Image, kind: FaceKind) -> Result<Vec<Face>, FaceError> {

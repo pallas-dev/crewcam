@@ -6,7 +6,6 @@ given once, followed by the packages it covers.
 Face models bundled in crewcam.exe:
 
 - YuNet face detector, Copyright (c) 2020 Shiqi Yu, MIT License
-- SFace face recognizer, OpenCV Zoo, Apache License 2.0
 - deepghs anime_face_detection `face_detect_v1.4_n`, MIT License
 
 Their license texts are listed below under `crewcam-face`.
