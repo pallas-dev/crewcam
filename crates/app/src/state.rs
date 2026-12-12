@@ -33,7 +33,7 @@ pub struct Saved {
     pub regions: HashMap<String, [f32; 4]>,
     /// Sources whose region is shown as is, without looking for faces.
     pub fixed: HashSet<String>,
-    /// Kind of faces to look for per source; real people when missing.
+    /// Kind of faces to look for per source; [`Faces::default`] when missing.
     pub faces: HashMap<String, Faces>,
     /// Don't show the how-to when starting.
     pub skip_guide: bool,
@@ -63,10 +63,11 @@ impl Default for Saved {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Faces {
-    #[default]
     Human,
     /// VTuber avatars and other anime-style faces.
     Anime,
+    /// The default: collabs often mix webcams and avatars.
+    #[default]
     Both,
 }
 

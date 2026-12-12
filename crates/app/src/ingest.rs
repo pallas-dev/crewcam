@@ -183,7 +183,7 @@ pub struct Ingest {
     regions: HashMap<String, Rect>,
     /// Sources whose region is shown as is, without looking for faces.
     fixed: HashSet<String>,
-    /// Kind of faces to look for per source, when not real people.
+    /// Kind of faces to look for per source, when not the default.
     kinds: HashMap<String, FaceKind>,
 }
 
@@ -223,7 +223,7 @@ impl Ingest {
 
     /// Looks for real faces, anime-style ones (VTuber avatars) or both in `id`.
     pub fn set_kind(&mut self, id: &str, kind: FaceKind) {
-        if kind == FaceKind::Human {
+        if kind == default_kind() {
             self.kinds.remove(id);
         } else {
             self.kinds.insert(id.to_string(), kind);
@@ -301,7 +301,9 @@ impl Ingest {
             let person = PersonCtl {
                 region: Mutex::new(self.regions.get(id).copied()),
                 fixed: AtomicBool::new(self.fixed.contains(id)),
-                kind: AtomicU8::new(kind_code(self.kinds.get(id).copied().unwrap_or_default())),
+                kind: AtomicU8::new(kind_code(
+                    self.kinds.get(id).copied().unwrap_or_else(default_kind),
+                )),
                 want_snapshot: AtomicBool::new(false),
             };
             let worker = Worker {
@@ -525,6 +527,11 @@ fn detect_loop(
             *r = Some((follow, job.t));
         }
     }
+}
+
+/// Kind of faces looked for unless a source says otherwise.
+fn default_kind() -> FaceKind {
+    crate::state::Faces::default().kind()
 }
 
 /// [`FaceKind`] as stored in an atomic.

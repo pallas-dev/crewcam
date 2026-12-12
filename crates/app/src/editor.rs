@@ -526,7 +526,7 @@ impl Editor {
     /// Looks for real faces, VTuber avatars or both in `id`, and captures
     /// the picker again so its boxes show what is found now.
     pub fn set_faces(&mut self, id: &str, faces: Faces, cx: &mut Context<Self>) {
-        if faces == Faces::Human {
+        if faces == Faces::default() {
             self.faces.remove(id);
         } else {
             self.faces.insert(id.to_string(), faces);
@@ -827,7 +827,7 @@ impl Editor {
         self.fixed.remove(id);
         self.ingest.set_fixed(id, false);
         self.faces.remove(id);
-        self.ingest.set_kind(id, Faces::Human.kind());
+        self.ingest.set_kind(id, Faces::default().kind());
         if self.renaming.as_deref() == Some(id) {
             self.renaming = None;
         }

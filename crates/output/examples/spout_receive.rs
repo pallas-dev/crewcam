@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Memory::{
-    FILE_MAP_ALL_ACCESS, MapViewOfFile, OpenFileMappingA, UnmapViewOfFile,
+    FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingA,
+    UnmapViewOfFile, VirtualQuery,
 };
 use windows::Win32::System::Threading::{
     MUTEX_ALL_ACCESS, OpenMutexW, OpenSemaphoreW, ReleaseMutex, ReleaseSemaphore,
@@ -44,6 +45,18 @@ fn read_shared(name: &str, len: usize) -> Option<Vec<u8>> {
             let r = WaitForSingleObject(m, 67);
             r == WAIT_OBJECT_0 || r == WAIT_ABANDONED
         });
+        // Another Spout app may have made the block smaller than asked for.
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let size = VirtualQuery(
+            Some(view.Value),
+            &mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        let len = if size == 0 {
+            0
+        } else {
+            len.min(mbi.RegionSize)
+        };
         let out = (!view.Value.is_null())
             .then(|| std::slice::from_raw_parts(view.Value.cast::<u8>(), len).to_vec());
         if let (true, Some(m)) = (locked, mutex) {
