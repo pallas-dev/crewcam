@@ -16,7 +16,8 @@ SOOP 이용약관과 초상권·저작권을 지켜서 사용하세요.
 - OBS Studio + Spout2 플러그인 (obs-spout2-plugin)
 - H.264 하드웨어 디코딩이 되는 그래픽카드 (없으면 CPU로 대체)
 
-설치는 필요 없습니다. 압축을 풀고 crewcam.exe를 실행하세요.
+설치 파일(setup.exe)로 설치했으면 시작 메뉴에서, zip을 받았으면 압축을 풀고
+crewcam.exe를 실행하세요. 제거는 「설정 → 앱」에서 합니다.
 설정은 %APPDATA%\crewcam\state.json 에 저장됩니다. 지우면 초기화됩니다.
 
 

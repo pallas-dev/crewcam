@@ -6,13 +6,13 @@
 
 ## 설치
 
-[Releases](https://github.com/pallas-dev/crewcam/releases)에서 `crewcam-<버전>-windows-x64.zip`을 받아 압축을 풀고 `crewcam.exe`를 실행합니다. 설치 과정은 없습니다.
+[Releases](https://github.com/pallas-dev/crewcam/releases)에서 `crewcam-<버전>-windows-x64-setup.exe`를 받아 실행합니다. 관리자 권한 없이 내 계정에만 설치되고(`%LOCALAPPDATA%\Programs\crewcam`), 시작 메뉴에 생기며, 「설정 → 앱」에서 제거할 수 있습니다. 새 버전 설치 파일을 실행하면 그대로 업데이트되고 설정은 유지됩니다. 설치 없이 쓰려면 `crewcam-<버전>-windows-x64.zip`을 풀어 `crewcam.exe`를 실행하세요.
 
 - Windows 10 / 11 (64비트)
 - [SOOP Live](https://www.sooplive.co.kr) 설치 (그리드 런처로 방송을 받습니다. 꺼져 있으면 자동 실행)
 - OBS Studio + [Spout2 플러그인](https://github.com/Off-World-Live/obs-spout2-plugin)
 
-코드 서명이 없어서 처음 실행할 때 「Windows의 PC 보호」가 뜰 수 있습니다. 「추가 정보」 → 「실행」을 누르세요. 사용 순서는 압축 파일 안 `README.txt`와 앱 오른쪽 아래 「연동하기」에 있습니다.
+코드 서명이 없어서 처음 실행할 때 「Windows의 PC 보호」가 뜰 수 있습니다. 「추가 정보」 → 「실행」을 누르세요. 사용 순서는 설치 폴더(또는 zip) 안 `README.txt`와 앱 오른쪽 아래 「연동하기」에 있습니다.
 
 ## 상태
 
@@ -70,11 +70,11 @@ cargo run            # 에디터 실행
 cargo test --workspace
 ```
 
-배포용 zip 만들기 (`cargo install cargo-about --locked --features cli` 필요):
+배포 파일 만들기 (`cargo install cargo-about --locked --features cli`, 설치 파일은 Inno Setup 6 필요: `winget install --id JRSoftware.InnoSetup -e --scope user`):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\package.ps1
-# → dist\crewcam-<버전>-windows-x64.zip (+ .sha256)
+# → dist\crewcam-<버전>-windows-x64-setup.exe, dist\crewcam-<버전>-windows-x64.zip (+ 각각 .sha256)
 ```
 
 릴리스 빌드는 `windows_subsystem = "windows"`라 콘솔 창이 없습니다. 앱 아이콘은 `crates/app/assets/logo.svg`에서 만들며, 로고를 고치면 `cargo run --release --manifest-path tools/icon/Cargo.toml`로 `crewcam.ico`와 PNG를 다시 만듭니다. 버전은 루트 `Cargo.toml`의 `workspace.package.version`이 exe 버전 정보와 zip 이름에 함께 쓰입니다.

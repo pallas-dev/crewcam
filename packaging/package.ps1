@@ -1,10 +1,14 @@
-# Builds a release crewcam.exe and zips it with the license files into
-# dist\crewcam-<version>-windows-x64.zip.
+# Builds a release crewcam.exe and packs it with the license files as
+#   dist\crewcam-<version>-windows-x64-setup.exe   (installer)
+#   dist\crewcam-<version>-windows-x64.zip         (portable)
+# each with a .sha256 file.
 #
 #   powershell -ExecutionPolicy Bypass -File packaging\package.ps1
 #
 # Needs cargo-about for the third-party notices:
 #   cargo install cargo-about --locked --features cli
+# and Inno Setup 6 for the installer (skipped with a warning if missing):
+#   winget install --id JRSoftware.InnoSetup -e --scope user
 param(
     # Cargo target directory. Defaults to target\ like a plain cargo build.
     [string]$TargetDir = ""
@@ -44,7 +48,28 @@ $zip = Join-Path "dist" "$name.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path "$stage\*" -DestinationPath $zip
 
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-"$hash  $name.zip" | Set-Content -Encoding ascii (Join-Path "dist" "$name.zip.sha256")
-Write-Host "== $zip"
-Write-Host "   sha256 $hash"
+function Write-Checksum([string]$file) {
+    $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+    "$hash  $(Split-Path -Leaf $file)" | Set-Content -Encoding ascii "$file.sha256"
+    Write-Host "== $file"
+    Write-Host "   sha256 $hash"
+}
+Write-Checksum $zip
+
+# Installer. ISCC from $env:ISCC, PATH, or the usual install folders.
+$iscc = @(
+    $env:ISCC,
+    (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,
+    "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+    "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $iscc) {
+    Write-Warning "Inno Setup 6 not found; skipped the installer."
+    return
+}
+$setup = Join-Path "dist" "$name-setup.exe"
+if (Test-Path $setup) { Remove-Item -Force $setup }
+& $iscc /Q "/DAppVersion=$version" "/DStage=$(Resolve-Path $stage)" "/O$(Resolve-Path dist)" packaging\crewcam.iss
+if ($LASTEXITCODE) { throw "ISCC failed" }
+Write-Checksum $setup
