@@ -68,13 +68,6 @@ pub enum FaceState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stats {
-    /// The broadcast's frame rate, from the timestamps of the frames
-    /// received in the last second (steady even when they arrive in bursts).
-    pub fps: f32,
-    /// Received bitrate, Mbit/s.
-    pub mbps: f32,
-    /// Agent reports P2P (`true`) or CDN (`false`) delivery.
-    pub p2p: Option<bool>,
     pub hardware: bool,
     pub resolution: Option<(u32, u32)>,
     pub face: FaceState,
@@ -85,9 +78,6 @@ pub struct Stats {
 impl Default for Stats {
     fn default() -> Self {
         Self {
-            fps: 0.0,
-            mbps: 0.0,
-            p2p: None,
             hardware: false,
             resolution: None,
             face: FaceState::Off,
@@ -688,9 +678,7 @@ fn session(
     let follow = RefCell::new(Follow::default());
     let mut started = false; // decoding starts at a keyframe
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
-    let (mut window_start, mut frames, mut bytes) = (Instant::now(), 0u32, 0usize);
-    let mut rate = FrameRate::default();
-    let mut p2p = None;
+    let mut window_start = Instant::now();
     let mut resolution = None;
 
     while !ctx.stopped() {
@@ -701,13 +689,10 @@ fn session(
         };
         match event {
             Some(GridEvent::Media(msg)) => {
-                bytes += msg.len();
                 for f in media::frames(&msg).flatten() {
                     if !f.kind.is_video() {
                         continue;
                     }
-                    frames += 1;
-                    rate.push(f.pts);
                     if f.kind == FrameKind::VideoKey {
                         started = true;
                         if resolution.is_none() {
@@ -793,66 +778,25 @@ fn session(
                     }
                 }
             }
-            Some(GridEvent::Control(v)) if v["SVC"].as_i64() == Some(grid::svc::SEND_LOG) => {
-                p2p = v["DATA"]["LOG"].as_str().map(|s| s.ends_with('P'));
-            }
             Some(GridEvent::Control(_)) | None => {}
         }
 
         let elapsed = window_start.elapsed();
         if elapsed >= Duration::from_secs(1) {
-            let secs = elapsed.as_secs_f32();
             let face_state = face_state(ctx, face, &follow.borrow(), clock.elapsed().as_secs_f64());
             let detector = face
                 .as_ref()
                 .and_then(|f| f.status.lock().ok()?.clone()?.ok());
             ctx.update(|s| {
-                s.stats.fps = rate.fps().unwrap_or(frames as f32 / secs);
-                s.stats.mbps = bytes as f32 * 8.0 / secs / 1e6;
-                s.stats.p2p = p2p;
                 s.stats.resolution = resolution;
                 s.stats.face = face_state;
                 s.stats.detector = detector;
             });
-            (window_start, frames, bytes) = (Instant::now(), 0, 0);
+            window_start = Instant::now();
         }
     }
     sess.close();
     Ok(Outcome::Stopped)
-}
-
-/// Frame rate from presentation timestamps: frames arrive in bursts and in
-/// decode order (B-frames go back in time), so the rate is taken from the
-/// gaps between neighbouring timestamps. Gaps well above the typical one
-/// (a dropped frame, a restart) are left out, and the rest are averaged:
-/// SOOP stamps whole milliseconds, so 60 fps comes as 17, 17, 16 ms.
-#[derive(Default)]
-struct FrameRate {
-    /// pts seen since the last [`FrameRate::fps`], 100 ns units.
-    pts: Vec<u64>,
-}
-
-impl FrameRate {
-    fn push(&mut self, pts: u64) {
-        self.pts.push(pts);
-    }
-
-    /// The rate over the frames pushed since the last call, then starts
-    /// over. `None` with too few frames to tell.
-    fn fps(&mut self) -> Option<f32> {
-        let mut pts = std::mem::take(&mut self.pts);
-        pts.sort_unstable();
-        pts.dedup();
-        let mut gaps: Vec<u64> = pts.windows(2).map(|w| w[1] - w[0]).collect();
-        if gaps.len() < 2 {
-            return None;
-        }
-        let mid = gaps.len() / 2;
-        let typical = *gaps.select_nth_unstable(mid).1;
-        let normal: Vec<u64> = gaps.into_iter().filter(|&g| g * 2 < typical * 3).collect();
-        let mean = normal.iter().sum::<u64>() as f32 / normal.len() as f32;
-        Some(1e7 / mean)
-    }
 }
 
 fn face_state(ctx: &WorkerCtx, face: &Option<FaceWorker>, follow: &Follow, t: f64) -> FaceState {
@@ -1048,39 +992,6 @@ mod tests {
         assert_eq!(faces[0].landmarks.unwrap()[0], [0.75, 0.75]);
         let inside: Vec<bool> = faces.iter().map(|f| in_region(region, f.rect)).collect();
         assert_eq!(inside, [true, true, false]);
-    }
-
-    #[test]
-    fn frame_rate_comes_from_timestamps_not_arrival() {
-        let pts = |i: u64| 1_000_000_000 + i * 10_000_000 / 60;
-        let mut r = FrameRate::default();
-        // 50 frames of a 60 fps stream in decode order (I P B B …): a late
-        // burst, so fewer than 60 arrived this second.
-        for i in 0..50u64 {
-            let display = match i % 3 {
-                0 => i,
-                1 => i + 1,
-                _ => i - 1,
-            };
-            r.push(pts(display));
-        }
-        let fps = r.fps().unwrap();
-        assert!((fps - 60.0).abs() < 0.01, "{fps}");
-        assert_eq!(r.fps(), None);
-        // A dropped frame and a restart far back in time change nothing.
-        for i in [200, 201, 203, 204, 205] {
-            r.push(pts(i));
-        }
-        for i in 0..4 {
-            r.push(5 + i * 10_000_000 / 60);
-        }
-        assert!((r.fps().unwrap() - 60.0).abs() < 0.01);
-        // Millisecond stamps: 17, 17, 16 ms …
-        for i in 0..60u64 {
-            r.push(i * 1000 / 60 * 10_000);
-        }
-        let fps = r.fps().unwrap();
-        assert!((fps - 60.0).abs() < 0.2, "{fps}");
     }
 
     #[test]

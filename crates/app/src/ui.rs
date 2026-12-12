@@ -499,29 +499,27 @@ fn kind_label(kind: LayoutKind) -> &'static str {
     }
 }
 
-/// Short status line and badge for a source row.
-fn describe(status: &SourceStatus) -> (String, &'static str) {
+/// Badge for a source row, and a line under the name only when something
+/// is wrong (the badge says the rest).
+fn describe(status: &SourceStatus) -> (Option<String>, &'static str) {
     match status {
-        SourceStatus::Checking => ("SOOP에서 확인 중…".into(), "확인 중"),
-        SourceStatus::Live { .. } => ("방송 중".into(), "LIVE"),
-        SourceStatus::LoginRequired => ("방송 중 · 로그인 필요 (연령 제한 등)".into(), "LIVE"),
-        SourceStatus::Offline => ("방송 대기 중".into(), "OFF"),
-        SourceStatus::Error(e) => (format!("조회 실패: {e}"), "오류"),
+        SourceStatus::Checking => (None, "확인 중"),
+        SourceStatus::Live { .. } => (None, "LIVE"),
+        SourceStatus::LoginRequired => (Some("로그인 필요 (연령 제한 등)".into()), "LIVE"),
+        SourceStatus::Offline => (None, "OFF"),
+        SourceStatus::Error(e) => (Some(format!("조회 실패: {e}")), "오류"),
     }
 }
 
 /// From this much enlargement on, a slot looks noticeably soft.
 const SOFT_ZOOM: f32 = 1.5;
 
-/// The line under a source's name: the broadcast's frame rate while it is
-/// received, otherwise what is going on with the video.
-fn describe_ingest(view: &IngestView) -> String {
+/// A line under a source's name when its video is in trouble.
+fn describe_ingest(view: &IngestView) -> Option<String> {
     match &view.state {
-        IngestState::Connecting => "연결 중…".into(),
-        IngestState::Receiving if view.stats.fps >= 0.5 => format!("{:.0}fps", view.stats.fps),
-        IngestState::Receiving => "연결 중…".into(),
-        IngestState::Retrying(_) => "다시 연결하는 중…".into(),
-        IngestState::Ended => "영상 없음".into(),
+        IngestState::Connecting | IngestState::Receiving => None,
+        IngestState::Retrying(_) => Some("다시 연결하는 중…".into()),
+        IngestState::Ended => Some("영상 없음".into()),
     }
 }
 
@@ -667,7 +665,7 @@ impl Editor {
             let status = self.status_of(&s.id);
             let (mut meta, label) = describe(status);
             if let Some(view) = self.ingest_view(&s.id) {
-                meta = describe_ingest(view);
+                meta = meta.or_else(|| describe_ingest(view));
             }
             let (badge_bg, badge_fg) = match status {
                 SourceStatus::Live { .. } | SourceStatus::LoginRequired => (t.live_bg, t.live_fg),
@@ -741,13 +739,15 @@ impl Editor {
                                 )
                                 .child(badge(label, badge_bg, badge_fg)),
                         )
-                        .child(
-                            div()
-                                .text_size(size::tiny())
-                                .text_color(rgb(t.text_muted))
-                                .truncate()
-                                .child(meta),
-                        ),
+                        .when_some(meta, |d, meta| {
+                            d.child(
+                                div()
+                                    .text_size(size::tiny())
+                                    .text_color(rgb(t.text_muted))
+                                    .truncate()
+                                    .child(meta),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -1401,10 +1401,9 @@ impl Editor {
         }
     }
 
-    /// Pinned under the inspector: how the output is doing and the way in
-    /// to connecting OBS.
+    /// Pinned under the inspector: the way in to connecting a broadcast
+    /// program (the dialog shows how the output is doing).
     fn link_footer(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let (status, sending, failed) = self.spout_status();
         div()
             .flex_none()
             .flex()
@@ -1414,10 +1413,6 @@ impl Editor {
             .py(px(16.0))
             .border_t_1()
             .border_color(rgb(t.border))
-            .child(
-                output_row(t, Icon::Broadcast, "Spout2 출력", status.into(), sending)
-                    .when(failed, |d| d.child(badge("오류", t.error_bg, t.error))),
-            )
             .child(
                 weak_button(t, "open-link", Icon::Broadcast, "연동하기")
                     .w_full()
