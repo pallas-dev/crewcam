@@ -720,7 +720,7 @@ impl Render for TextInput {
         div()
             .flex()
             .items_center()
-            .h(px(if self.compact { 30.0 } else { 40.0 }))
+            .h(px(if self.compact { 32.0 } else { 40.0 }))
             .px(px(if self.compact { 8.0 } else { 14.0 }))
             .w_full()
             .rounded(px(if self.compact { 8.0 } else { 10.0 }))

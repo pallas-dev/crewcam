@@ -191,7 +191,7 @@ fn segment(
 }
 
 /// Height of every button, chip, segmented control and number field.
-const CONTROL_H: f32 = 36.0;
+const CONTROL_H: f32 = 32.0;
 
 /// Shape and type every text button shares; only the colors differ.
 fn button_base(id: impl Into<ElementId>) -> Stateful<Div> {
@@ -262,7 +262,8 @@ fn plain_button(
         .when(!label.is_empty(), |d| d.child(label))
 }
 
-/// Square icon-only button (gray fill) with a tooltip, as tall as the others.
+/// Square icon-only button (gray fill) with a tooltip, as tall as the others. The
+/// same size everywhere, source rows included.
 fn icon_button(
     t: &Theme,
     id: impl Into<ElementId>,
@@ -282,17 +283,7 @@ fn icon_button(
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
         .tooltip(tip(tooltip))
-        .child(icon(glyph, px(18.0), t.text_sub))
-}
-
-/// The smaller icon button inside a source row, where four sit beside a name.
-fn row_button(
-    t: &Theme,
-    id: impl Into<ElementId>,
-    glyph: Icon,
-    tooltip: &'static str,
-) -> Stateful<Div> {
-    icon_button(t, id, glyph, tooltip).size(px(28.0))
+        .child(icon(glyph, px(16.0), t.text_sub))
 }
 
 /// One output in the inspector: icon, name and a status line.
@@ -759,46 +750,56 @@ impl Editor {
                         ),
                 )
                 .child(
-                    row_button(t, ("name", i), Icon::Pencil, "닉네임 바꾸기").on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.start_rename(&name_id, window, cx)
-                        }),
-                    ),
-                )
-                .child(
-                    row_button(
-                        t,
-                        ("face", i),
-                        Icon::FaceScan,
-                        if has_face {
-                            "우선 얼굴·구역 정해짐 (눌러서 바꾸기)"
-                        } else {
-                            "우선 얼굴·구역 정하기 (여러 명이 나올 때)"
-                        },
-                    )
-                    .when(has_face, |d| d.bg(rgb(t.accent_weak)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select(&face_id, cx);
-                        this.open_picker(&face_id, cx)
-                    })),
-                )
-                .child(
-                    row_button(
-                        t,
-                        ("vis", i),
-                        if s.visible { Icon::Eye } else { Icon::EyeOff },
-                        if s.visible {
-                            "화면에 표시 중 (눌러서 숨기기)"
-                        } else {
-                            "숨김 (눌러서 표시)"
-                        },
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_visible(&vis_id, cx))),
-                )
-                .child(
-                    row_button(t, ("del", i), Icon::Close, "소스 삭제").on_click(
-                        cx.listener(move |this, _, _, cx| this.remove_source(&del_id, cx)),
-                    ),
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap_1()
+                        .child(
+                            icon_button(t, ("name", i), Icon::Pencil, "닉네임 바꾸기").on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.start_rename(&name_id, window, cx)
+                                }),
+                            ),
+                        )
+                        .child(
+                            icon_button(
+                                t,
+                                ("face", i),
+                                Icon::FaceScan,
+                                if has_face {
+                                    "우선 얼굴·구역 정해짐 (눌러서 바꾸기)"
+                                } else {
+                                    "우선 얼굴·구역 정하기 (여러 명이 나올 때)"
+                                },
+                            )
+                            .when(has_face, |d| d.bg(rgb(t.accent_weak)))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.select(&face_id, cx);
+                                    this.open_picker(&face_id, cx)
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_button(
+                                t,
+                                ("vis", i),
+                                if s.visible { Icon::Eye } else { Icon::EyeOff },
+                                if s.visible {
+                                    "화면에 표시 중 (눌러서 숨기기)"
+                                } else {
+                                    "숨김 (눌러서 표시)"
+                                },
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_visible(&vis_id, cx)),
+                            ),
+                        )
+                        .child(
+                            icon_button(t, ("del", i), Icon::Close, "소스 삭제").on_click(
+                                cx.listener(move |this, _, _, cx| this.remove_source(&del_id, cx)),
+                            ),
+                        ),
                 )
         });
 
