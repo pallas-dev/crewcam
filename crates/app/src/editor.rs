@@ -2,23 +2,24 @@
 
 use crate::{
     assets::Icon,
-    ingest::{FaceState, Ingest, IngestState, PersonState, SnapshotFace, Stats},
+    ingest::{FaceState, Ingest, IngestState, SnapshotFace, Stats},
     state::{self, FaceSize, Saved},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
 };
 use crewcam_decode::PreviewFrame;
-use crewcam_face::Embedding;
+use crewcam_face::{Embedding, Rect as FaceRect};
 use crewcam_layout::{
-    Aspect, CANVAS, LayoutKind, NoFace, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
+    Aspect, CANVAS, GAP_RANGE, LayoutKind, NoFace, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
     order::{self, DropAction, SortMode, Source},
 };
 use crewcam_output::{Faceless, Layout as OutputLayout, OutputState, Shape, Slot as OutputSlot};
 use crewcam_source_soop::{Broadcast, LookupError, SoopClient, parse_station};
 use gpui::{
-    Context, Entity, Focusable, RenderImage, SharedString, Subscription, Window, prelude::*,
+    Bounds, Context, Entity, Focusable, Pixels, Point, RenderImage, SharedString, Subscription,
+    Window, prelude::*,
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 /// How often live status is refreshed.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
@@ -68,12 +69,33 @@ impl SourceStatus {
     }
 }
 
+/// What the picker's frame does with the pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickMode {
+    /// Click a face to follow that person first.
+    Face,
+    /// Drag a box: only faces inside it are followed.
+    Region,
+}
+
 /// The “pick a person” dialog for one source.
 pub struct Picker {
     pub id: String,
     /// The captured frame, once it arrives.
     pub view: Option<PickerView>,
     pub error: Option<SharedString>,
+    pub mode: PickMode,
+    /// Box being dragged: where it started and where the pointer is, normalized.
+    pub drag: Option<((f32, f32), (f32, f32))>,
+    /// Where the frame was drawn, to turn pointer positions into frame ones.
+    pub bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+/// How OBS gets the picture, as the link dialog explains it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Link {
+    Spout,
+    Web,
 }
 
 pub struct PickerView {
@@ -101,9 +123,14 @@ pub struct Editor {
     /// Source being renamed, and its name field.
     pub renaming: Option<String>,
     pub rename_input: Entity<TextInput>,
-    /// The how-to shown after pressing start.
-    pub guide: bool,
+    /// The “connect to OBS” dialog, open on this method.
+    pub link: Option<Link>,
+    /// It opened because start was pressed (offers not to show it again).
+    pub link_on_start: bool,
     pub skip_guide: bool,
+    /// Slot size and gap fields.
+    pub size_input: Entity<TextInput>,
+    pub gap_input: Entity<TextInput>,
     /// Receive video for live sources.
     pub receive: bool,
     pub face_follow: bool,
@@ -114,7 +141,11 @@ pub struct Editor {
     pub output_state: Option<OutputState>,
     /// Picked person per source (face feature).
     targets: HashMap<String, Vec<f32>>,
+    /// Priority region per source.
+    regions: HashMap<String, [f32; 4]>,
     pub picker: Option<Picker>,
+    /// Tab for the next picker opened.
+    picker_mode: Option<PickMode>,
     pub previews: HashMap<String, Preview>,
     pub ingest_views: HashMap<String, IngestView>,
     ingest: Ingest,
@@ -134,6 +165,14 @@ impl Editor {
         });
         let rename_input =
             cx.new(|cx| TextInput::new("비우면 SOOP 닉네임으로 돌아가요", theme, cx));
+        let number = |cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                let mut input = TextInput::new("", theme, cx);
+                input.compact = true;
+                input
+            })
+        };
+        let (size_input, gap_input) = (number(cx), number(cx));
 
         let subscriptions = vec![
             cx.subscribe(
@@ -150,6 +189,29 @@ impl Editor {
                     InputEvent::Cancel => this.cancel_rename(cx),
                 },
             ),
+            cx.subscribe(
+                &size_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(text) => this.type_size(text, cx),
+                    InputEvent::Cancel => this.show_numbers(true, cx),
+                },
+            ),
+            cx.subscribe(
+                &gap_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(text) => this.type_gap(text, cx),
+                    InputEvent::Cancel => this.show_numbers(true, cx),
+                },
+            ),
+            // Leaving a number field takes what was typed.
+            cx.on_blur(&size_input.focus_handle(cx), window, |this, _, cx| {
+                let text = this.size_input.read(cx).text();
+                this.type_size(&text, cx)
+            }),
+            cx.on_blur(&gap_input.focus_handle(cx), window, |this, _, cx| {
+                let text = this.gap_input.read(cx).text();
+                this.type_gap(&text, cx)
+            }),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             // Unregister the Spout sender before the process goes away.
             cx.on_app_quit(|this: &mut Self, _| {
@@ -181,15 +243,20 @@ impl Editor {
             input_error: None,
             renaming: None,
             rename_input,
-            guide: false,
+            link: None,
+            link_on_start: false,
             skip_guide: saved.skip_guide,
+            size_input,
+            gap_input,
             receive: saved.receive,
             face_follow: saved.face_follow,
             face_size: saved.face_size,
             spout: saved.spout,
             output_state: None,
             targets: saved.targets,
+            regions: saved.regions,
             picker: None,
+            picker_mode: None,
             previews: HashMap::new(),
             ingest_views: HashMap::new(),
             ingest: Ingest::new(),
@@ -202,6 +269,10 @@ impl Editor {
                 .ingest
                 .set_target(id, Embedding::normalized(v.clone()));
         }
+        for (id, r) in &editor.regions {
+            editor.ingest.set_region(id, Some(face_rect(*r)));
+        }
+        editor.show_numbers(true, cx);
         editor.start_refresh_loop(cx);
         editor.start_preview_loop(cx);
         editor
@@ -229,6 +300,7 @@ impl Editor {
             face_size: self.face_size,
             spout: self.spout,
             targets: self.targets.clone(),
+            regions: self.regions.clone(),
             skip_guide: self.skip_guide,
         };
         if let Err(e) = state::save(&saved) {
@@ -240,6 +312,8 @@ impl Editor {
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.persist();
         self.sync_ingest(cx);
+        // Auto size follows the slot count, so its number may have moved.
+        self.show_numbers(false, cx);
         cx.notify();
     }
 
@@ -346,13 +420,19 @@ impl Editor {
             id: id.to_string(),
             view: None,
             error,
+            // A recapture stays on the tab it was on.
+            mode: self.picker_mode.take().unwrap_or(PickMode::Face),
+            drag: None,
+            bounds: Rc::default(),
         });
         cx.notify();
     }
 
     /// Captures a new frame in the open picker.
     pub fn recapture(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.picker.as_ref().map(|p| p.id.clone()) {
+        if let Some(p) = &self.picker {
+            let id = p.id.clone();
+            self.picker_mode = Some(p.mode);
             self.open_picker(&id, cx);
         }
     }
@@ -362,6 +442,87 @@ impl Editor {
             cx.drop_image(view.image, None);
         }
         cx.notify();
+    }
+
+    pub fn set_pick_mode(&mut self, mode: PickMode, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.picker {
+            p.mode = mode;
+            p.drag = None;
+        }
+        cx.notify();
+    }
+
+    // ---- priority region ------------------------------------------------------
+
+    pub fn region(&self, id: &str) -> Option<[f32; 4]> {
+        self.regions.get(id).copied()
+    }
+
+    /// Pointer position over the picker frame, normalized and kept inside it.
+    fn frame_point(&self, pos: Point<Pixels>) -> Option<(f32, f32)> {
+        let b = self.picker.as_ref()?.bounds.get();
+        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
+        if w < 1.0 || h < 1.0 {
+            return None;
+        }
+        Some((
+            (f32::from(pos.x - b.origin.x) / w).clamp(0.0, 1.0),
+            (f32::from(pos.y - b.origin.y) / h).clamp(0.0, 1.0),
+        ))
+    }
+
+    pub fn region_down(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(p) = self.frame_point(pos) else {
+            return;
+        };
+        if let Some(picker) = &mut self.picker {
+            picker.drag = Some((p, p));
+        }
+        cx.notify();
+    }
+
+    pub fn region_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(p) = self.frame_point(pos) else {
+            return;
+        };
+        if let Some((_, end)) = self.picker.as_mut().and_then(|pk| pk.drag.as_mut()) {
+            *end = p;
+            cx.notify();
+        }
+    }
+
+    /// Ends a drag: a box big enough becomes the source's priority region.
+    pub fn region_up(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let end = self.frame_point(pos);
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let Some((a, last)) = picker.drag.take() else {
+            return;
+        };
+        let b = end.unwrap_or(last);
+        let rect = [
+            a.0.min(b.0),
+            a.1.min(b.1),
+            (a.0 - b.0).abs(),
+            (a.1 - b.1).abs(),
+        ];
+        let id = picker.id.clone();
+        if rect[2] < 0.03 || rect[3] < 0.03 {
+            cx.notify();
+            return;
+        }
+        self.regions.insert(id.clone(), rect);
+        self.ingest.set_region(&id, Some(face_rect(rect)));
+        // A region only matters while following faces.
+        self.face_follow = true;
+        self.changed(cx);
+    }
+
+    pub fn clear_region(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.regions.remove(id);
+        self.ingest.set_region(id, None);
+        self.changed(cx);
     }
 
     /// Follows face `ix` of the picker snapshot from now on.
@@ -419,16 +580,6 @@ impl Editor {
             error: snapshot.error,
         });
         true
-    }
-
-    /// How following the picked person of `id` is going.
-    pub fn person_state(&self, id: &str) -> Option<&PersonState> {
-        self.ingest_views.get(id).map(|v| &v.stats.person)
-    }
-
-    pub fn set_spout(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.spout = on;
-        self.changed(cx);
     }
 
     /// Name of the face detector the workers use, once one is running.
@@ -634,7 +785,10 @@ impl Editor {
     pub fn start(&mut self, cx: &mut Context<Self>) {
         self.receive = true;
         self.spout = true;
-        self.guide = !self.skip_guide;
+        if !self.skip_guide {
+            self.link = Some(Link::Spout);
+            self.link_on_start = true;
+        }
         self.changed(cx);
     }
 
@@ -644,8 +798,20 @@ impl Editor {
         self.changed(cx);
     }
 
-    pub fn close_guide(&mut self, cx: &mut Context<Self>) {
-        self.guide = false;
+    /// Opens the “connect to OBS” dialog from its button.
+    pub fn open_link(&mut self, cx: &mut Context<Self>) {
+        self.link = Some(Link::Spout);
+        self.link_on_start = false;
+        cx.notify();
+    }
+
+    pub fn set_link(&mut self, link: Link, cx: &mut Context<Self>) {
+        self.link = Some(link);
+        cx.notify();
+    }
+
+    pub fn close_link(&mut self, cx: &mut Context<Self>) {
+        self.link = None;
         cx.notify();
     }
 
@@ -658,6 +824,8 @@ impl Editor {
         self.sources.retain(|s| s.id != id);
         self.status.remove(id);
         self.targets.remove(id);
+        self.regions.remove(id);
+        self.ingest.set_region(id, None);
         if self.renaming.as_deref() == Some(id) {
             self.renaming = None;
         }
@@ -773,10 +941,84 @@ impl Editor {
         self.changed(cx);
     }
 
-    pub fn nudge_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let l = &mut self.layout;
-        l.slot_size = (l.slot_size + delta).clamp(SLOT_SIZE_RANGE.0, SLOT_SIZE_RANGE.1);
+    /// Slot width the preview shows right now (auto picks it from the count).
+    pub fn shown_slot_size(&self) -> f32 {
+        if !self.layout.auto_size {
+            return self.layout.slot_size;
+        }
+        let display = order::sorted(&self.sources, self.sort);
+        let count = order::on_air(&display).len().max(1);
+        crewcam_layout::compute(&self.layout, count)
+            .first()
+            .map_or(self.layout.slot_size, |r| r.w)
+    }
+
+    pub fn set_auto_size(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !on {
+            // Carry on from the size auto had picked.
+            self.layout.slot_size = self
+                .shown_slot_size()
+                .round()
+                .clamp(SLOT_SIZE_RANGE.0, SLOT_SIZE_RANGE.1);
+        }
+        self.layout.auto_size = on;
         self.changed(cx);
+    }
+
+    fn set_slot_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.layout.slot_size = size.round().clamp(SLOT_SIZE_RANGE.0, SLOT_SIZE_RANGE.1);
+        self.layout.auto_size = false;
+        self.changed(cx);
+    }
+
+    /// −/+ step by 10px from what is shown, also when auto had picked it.
+    pub fn nudge_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = ((self.shown_slot_size() + delta) / 10.0).round() * 10.0;
+        self.set_slot_size(next, cx);
+    }
+
+    fn type_size(&mut self, text: &str, cx: &mut Context<Self>) {
+        // Leaving the field without typing keeps auto as it is.
+        if self.size_input.read(cx).is_editing()
+            && let Some(v) = parse_px(text)
+        {
+            self.set_slot_size(v, cx);
+        }
+        self.show_numbers(true, cx);
+    }
+
+    fn set_gap(&mut self, gap: f32, cx: &mut Context<Self>) {
+        self.layout.gap = gap.round().clamp(GAP_RANGE.0, GAP_RANGE.1);
+        self.changed(cx);
+    }
+
+    /// −/+ step by 4px.
+    pub fn nudge_gap(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = ((self.layout.gap + delta) / 4.0).round() * 4.0;
+        self.set_gap(next, cx);
+    }
+
+    fn type_gap(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.gap_input.read(cx).is_editing()
+            && let Some(v) = parse_px(text)
+        {
+            self.set_gap(v, cx);
+        }
+        self.show_numbers(true, cx);
+    }
+
+    /// Puts the current slot size and gap in their fields. Without `force`,
+    /// a field being typed in is left alone.
+    pub fn show_numbers(&mut self, force: bool, cx: &mut Context<Self>) {
+        let size = format!("{:.0}", self.shown_slot_size());
+        let gap = format!("{:.0}", self.layout.gap);
+        for (input, text) in [(&self.size_input, size), (&self.gap_input, gap)] {
+            input.update(cx, |i, cx| {
+                if (force || !i.is_editing()) && i.text() != text {
+                    i.show(text, cx);
+                }
+            });
+        }
     }
 
     pub fn toggle_visible(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -800,5 +1042,28 @@ impl Editor {
             self.sort = SortMode::Manual;
             self.changed(cx);
         }
+    }
+}
+
+/// A number typed in a field; a trailing "px" and spaces are fine.
+fn parse_px(text: &str) -> Option<f32> {
+    let t = text.trim().trim_end_matches("px").trim();
+    t.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn face_rect([x, y, w, h]: [f32; 4]) -> FaceRect {
+    FaceRect { x, y, w, h }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_px;
+
+    #[test]
+    fn typed_numbers() {
+        assert_eq!(parse_px(" 260 "), Some(260.0));
+        assert_eq!(parse_px("180px"), Some(180.0));
+        assert_eq!(parse_px("abc"), None);
+        assert_eq!(parse_px(""), None);
     }
 }

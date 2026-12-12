@@ -24,6 +24,14 @@ pub enum LayoutKind {
     Left,
     /// A column along the right edge; wraps leftward.
     Right,
+    /// A row in the top-left corner: along the top edge from the left.
+    TopLeft,
+    /// A row in the top-right corner: along the top edge, ending at the right.
+    TopRight,
+    /// A row in the bottom-left corner.
+    BottomLeft,
+    /// A row in the bottom-right corner.
+    BottomRight,
     /// A centered grid that picks the column count giving the largest slots.
     /// Ignores [`SlotLayout::slot_size`].
     Grid,
@@ -74,7 +82,10 @@ pub enum NoFace {
 #[serde(default)]
 pub struct SlotLayout {
     pub kind: LayoutKind,
-    /// Slot width in canvas pixels (ignored by [`LayoutKind::Grid`]).
+    /// Pick the slot size from the slot count instead of [`SlotLayout::slot_size`].
+    pub auto_size: bool,
+    /// Slot width in canvas pixels when not [`SlotLayout::auto_size`]. A grid
+    /// never grows past it but may shrink below it to fit.
     pub slot_size: f32,
     /// Space between slots in canvas pixels.
     pub gap: f32,
@@ -88,10 +99,38 @@ pub struct SlotLayout {
     pub no_face: NoFace,
 }
 
+impl LayoutKind {
+    /// The picker's 3×3 board, read row by row: corners and edges where the
+    /// slots go, the grid in the middle.
+    pub const BOARD: [LayoutKind; 9] = [
+        LayoutKind::TopLeft,
+        LayoutKind::Top,
+        LayoutKind::TopRight,
+        LayoutKind::Left,
+        LayoutKind::Grid,
+        LayoutKind::Right,
+        LayoutKind::BottomLeft,
+        LayoutKind::Bottom,
+        LayoutKind::BottomRight,
+    ];
+
+    /// Slots run in rows (along the top or bottom edge) rather than columns.
+    pub fn is_row(self) -> bool {
+        !matches!(
+            self,
+            LayoutKind::Left | LayoutKind::Right | LayoutKind::Grid
+        )
+    }
+}
+
+/// Smallest and largest space between slots the editor allows.
+pub const GAP_RANGE: (f32, f32) = (0.0, 120.0);
+
 impl Default for SlotLayout {
     fn default() -> Self {
         Self {
             kind: LayoutKind::Bottom,
+            auto_size: true,
             slot_size: 260.0,
             gap: 12.0,
             margin: 24.0,
@@ -114,7 +153,11 @@ impl SlotLayout {
 }
 
 /// Smallest and largest slot width the editor allows.
-pub const SLOT_SIZE_RANGE: (f32, f32) = (120.0, 640.0);
+pub const SLOT_SIZE_RANGE: (f32, f32) = (120.0, 1000.0);
+
+/// With [`SlotLayout::auto_size`], an edge bar never reaches further into the
+/// canvas than this (about a quarter of its height), so the game stays visible.
+pub const AUTO_MAX_DEPTH: f32 = 300.0;
 
 /// An axis-aligned rectangle in canvas pixels. Fractional values are kept on
 /// purpose: the compositor samples sub-pixel crops so motion stays smooth.
@@ -145,13 +188,46 @@ pub fn compute(layout: &SlotLayout, count: usize) -> Vec<Rect> {
     let gap = layout.gap.max(0.0);
     let margin = layout.margin.max(0.0).min(cw.min(ch) / 2.0 - 1.0);
 
+    let manual = (!layout.auto_size).then_some(layout.slot_size);
     match layout.kind {
-        LayoutKind::Grid => grid(count, cw, ch, ratio, gap, margin),
-        kind => edge(kind, count, layout.slot_size, cw, ch, ratio, gap, margin),
+        LayoutKind::Grid => grid(count, manual, cw, ch, ratio, gap, margin),
+        kind => {
+            let size = manual.unwrap_or_else(|| auto_edge_size(kind, count, ratio, gap, margin));
+            edge(kind, count, size, cw, ch, ratio, gap, margin)
+        }
     }
 }
 
-fn grid(count: usize, cw: f32, ch: f32, ratio: f32, gap: f32, margin: f32) -> Vec<Rect> {
+/// Largest slot width that puts all `count` slots in one line along the edge
+/// without the bar reaching deeper than [`AUTO_MAX_DEPTH`].
+fn auto_edge_size(kind: LayoutKind, count: usize, ratio: f32, gap: f32, margin: f32) -> f32 {
+    let (cw, ch) = CANVAS;
+    let n = count.max(1) as f32;
+    if kind.is_row() {
+        // A corner keeps to its half of the edge.
+        let corner = !matches!(kind, LayoutKind::Top | LayoutKind::Bottom);
+        let span = if corner {
+            cw / 2.0 - margin
+        } else {
+            cw - 2.0 * margin
+        };
+        let fit = (span - (n - 1.0) * gap) / n;
+        fit.min(AUTO_MAX_DEPTH * ratio)
+    } else {
+        let fit_h = (ch - 2.0 * margin - (n - 1.0) * gap) / n;
+        (fit_h * ratio).min(AUTO_MAX_DEPTH)
+    }
+}
+
+fn grid(
+    count: usize,
+    max_w: Option<f32>,
+    cw: f32,
+    ch: f32,
+    ratio: f32,
+    gap: f32,
+    margin: f32,
+) -> Vec<Rect> {
     // Pick the column count that yields the widest slot that still fits.
     let (cols, rows, w) = (1..=count)
         .map(|cols| {
@@ -164,6 +240,7 @@ fn grid(count: usize, cw: f32, ch: f32, ratio: f32, gap: f32, margin: f32) -> Ve
             if cand.2 > best.2 { cand } else { best }
         });
 
+    let w = max_w.map_or(w, |m| w.min(m.clamp(SLOT_SIZE_RANGE.0, SLOT_SIZE_RANGE.1)));
     let h = w / ratio;
     let total_h = rows as f32 * h + (rows as f32 - 1.0) * gap;
     let y0 = (ch - total_h) / 2.0;
@@ -195,7 +272,7 @@ fn edge(
     gap: f32,
     margin: f32,
 ) -> Vec<Rect> {
-    let horizontal = matches!(kind, LayoutKind::Bottom | LayoutKind::Top);
+    let horizontal = kind.is_row();
     let mut w = slot_size.clamp(SLOT_SIZE_RANGE.0, SLOT_SIZE_RANGE.1);
     let mut h = w / ratio;
 
@@ -234,11 +311,21 @@ fn edge(
             let line = i / per_line;
             let in_line = per_line.min(count - line * per_line);
             let line_len = in_line as f32 * unit + (in_line as f32 - 1.0) * gap;
-            let main = (main_len - line_len) / 2.0 + (i - line * per_line) as f32 * (unit + gap);
+            // Corner rows start at their corner; the rest are centred.
+            let start = match kind {
+                LayoutKind::TopLeft | LayoutKind::BottomLeft => margin,
+                LayoutKind::TopRight | LayoutKind::BottomRight => main_len - margin - line_len,
+                _ => (main_len - line_len) / 2.0,
+            };
+            let main = start + (i - line * per_line) as f32 * (unit + gap);
             let offset = line as f32 * (cross + gap);
             let (x, y) = match kind {
-                LayoutKind::Bottom => (main, ch - margin - h - offset),
-                LayoutKind::Top => (main, margin + offset),
+                LayoutKind::Bottom | LayoutKind::BottomLeft | LayoutKind::BottomRight => {
+                    (main, ch - margin - h - offset)
+                }
+                LayoutKind::Top | LayoutKind::TopLeft | LayoutKind::TopRight => {
+                    (main, margin + offset)
+                }
                 LayoutKind::Left => (margin + offset, main),
                 LayoutKind::Right => (cw - margin - w - offset, main),
                 LayoutKind::Grid => unreachable!("grid handled separately"),
@@ -257,6 +344,7 @@ mod tests {
     fn layout(kind: LayoutKind, size: f32, aspect: Aspect) -> SlotLayout {
         SlotLayout {
             kind,
+            auto_size: false,
             slot_size: size,
             gap: 10.0,
             margin: 20.0,
@@ -401,6 +489,64 @@ mod tests {
         }
         // The chosen ratio is kept for when slots go back to rectangles.
         assert_eq!(l.aspect, Aspect::SIXTEEN_NINE);
+    }
+
+    #[test]
+    fn auto_size_fills_one_line_but_stays_shallow() {
+        let mut l = layout(LayoutKind::Bottom, 200.0, Aspect::SQUARE);
+        l.auto_size = true;
+        // Few sources: as big as the depth cap allows.
+        let r = compute(&l, 2);
+        assert!((r[0].h - AUTO_MAX_DEPTH).abs() < EPS);
+        // Many: they shrink to stay on one line.
+        let r = compute(&l, 8);
+        assert!(r.iter().all(|s| (s.y - r[0].y).abs() < EPS), "one line");
+        assert!(r[0].h < AUTO_MAX_DEPTH);
+        inside_canvas(&r);
+        no_overlap(&r);
+        // A corner keeps to half the width.
+        l.kind = LayoutKind::BottomLeft;
+        let r = compute(&l, 4);
+        assert!(r.last().unwrap().right() <= 960.0 + EPS);
+        // Columns cap their width instead.
+        l.kind = LayoutKind::Left;
+        let r = compute(&l, 2);
+        assert!((r[0].w - AUTO_MAX_DEPTH).abs() < EPS);
+    }
+
+    #[test]
+    fn corner_rows_start_at_their_corner() {
+        let l = layout(LayoutKind::TopRight, 200.0, Aspect::SQUARE);
+        let r = compute(&l, 3);
+        assert!((r[2].right() - (1920.0 - 20.0)).abs() < EPS);
+        assert!(r.iter().all(|s| (s.y - 20.0).abs() < EPS));
+        assert!(r.windows(2).all(|w| w[0].x < w[1].x));
+        let l = layout(LayoutKind::BottomLeft, 200.0, Aspect::SQUARE);
+        let r = compute(&l, 3);
+        assert!((r[0].x - 20.0).abs() < EPS);
+        assert!((r[0].bottom() - (1080.0 - 20.0)).abs() < EPS);
+        // Wrapping still stays in the corner and on the canvas.
+        let l = layout(LayoutKind::BottomRight, 600.0, Aspect::SQUARE);
+        let r = compute(&l, 4);
+        assert!((r[3].right() - (1920.0 - 20.0)).abs() < EPS);
+        inside_canvas(&r);
+        no_overlap(&r);
+    }
+
+    #[test]
+    fn a_manual_grid_never_grows_past_its_size() {
+        let mut l = layout(LayoutKind::Grid, 200.0, Aspect::SQUARE);
+        for s in compute(&l, 3) {
+            assert!((s.w - 200.0).abs() < EPS);
+        }
+        l.auto_size = true;
+        assert!(compute(&l, 3)[0].w > 200.0);
+        // Too big to fit: it still shrinks.
+        l.auto_size = false;
+        l.slot_size = 640.0;
+        let r = compute(&l, 9);
+        inside_canvas(&r);
+        no_overlap(&r);
     }
 
     #[test]

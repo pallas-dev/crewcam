@@ -6,9 +6,10 @@
 
 use crate::{
     assets::{Icon, LOGO, icon},
-    editor::{Editor, IngestView, REFRESH_EVERY, SourceStatus},
+    editor::{Editor, IngestView, Link, PickMode, REFRESH_EVERY, SourceStatus},
     ingest::{FaceState, IngestState, PersonState},
     state::FaceSize,
+    text_input::TextInput,
     theme::{Theme, ThemeMode, font, size},
 };
 use crewcam_face::SAME_PERSON;
@@ -18,8 +19,9 @@ use crewcam_layout::{
 };
 use crewcam_output::OutputState;
 use gpui::{
-    AnyView, Context, Div, ElementId, Entity, FontWeight, MouseButton, ObjectFit, Pixels, Point,
-    SharedString, Stateful, Window, div, img, prelude::*, px, rgb, rgba, transparent_black,
+    AnyView, Context, Div, ElementId, Entity, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, SharedString, Stateful, Window, canvas,
+    div, img, prelude::*, px, rgb, rgba, transparent_black,
 };
 
 /// Payload while dragging a row in the source list (reorders).
@@ -123,7 +125,7 @@ fn chip(
     let fg = if on { t.accent_weak_text } else { t.text_sub };
     let base = div()
         .id(id)
-        .h(px(32.0))
+        .h(px(CONTROL_H))
         .px(px(12.0))
         .flex()
         .flex_none()
@@ -166,7 +168,7 @@ fn segment(
     let label: SharedString = label.into();
     let base = div()
         .id(id)
-        .h(px(28.0))
+        .h(px(CONTROL_H - 6.0))
         .px(px(12.0))
         .flex()
         .items_center()
@@ -188,6 +190,26 @@ fn segment(
     }
 }
 
+/// Height of every button, chip, segmented control and number field.
+const CONTROL_H: f32 = 36.0;
+
+/// Shape and type every text button shares; only the colors differ.
+fn button_base(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(CONTROL_H))
+        .px(px(14.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap_1p5()
+        .rounded(px(8.0))
+        .text_size(size::caption())
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+}
+
 /// Solid Toss Blue button: the one main action on screen.
 fn primary_button(
     t: &Theme,
@@ -196,23 +218,12 @@ fn primary_button(
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
     let hover = t.accent_hover;
-    div()
-        .id(id)
-        .h(px(40.0))
-        .pl(px(14.0))
-        .pr(px(18.0))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1p5()
-        .rounded(px(8.0))
+    button_base(id)
+        .pl(px(12.0))
         .bg(rgb(t.accent))
         .text_color(rgb(t.on_accent))
-        .text_size(size::body())
-        .font_weight(FontWeight::SEMIBOLD)
-        .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
-        .child(icon(leading, px(18.0), t.on_accent))
+        .child(icon(leading, px(16.0), t.on_accent))
         .child(label.into())
 }
 
@@ -225,22 +236,10 @@ fn weak_button(
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
     let hover = t.fill_hover;
-    let weak = t.accent_weak;
-    div()
-        .id(id)
-        .h(px(34.0))
-        .pl(px(10.0))
-        .pr(px(14.0))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_1p5()
-        .rounded(px(8.0))
-        .bg(rgb(weak))
+    button_base(id)
+        .pl(px(12.0))
+        .bg(rgb(t.accent_weak))
         .text_color(rgb(t.accent_weak_text))
-        .text_size(size::caption())
-        .font_weight(FontWeight::SEMIBOLD)
-        .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
         .child(icon(leading, px(16.0), t.accent_weak_text))
         .child(label.into())
@@ -253,26 +252,17 @@ fn plain_button(
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
     let hover = t.fill_hover;
-    div()
-        .id(id)
-        .h(px(34.0))
-        .px(px(14.0))
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded(px(8.0))
+    let label: SharedString = label.into();
+    button_base(id)
         .bg(rgb(t.elevated))
         .border_1()
         .border_color(rgb(t.border))
         .text_color(rgb(t.text_sub))
-        .text_size(size::caption())
-        .font_weight(FontWeight::SEMIBOLD)
-        .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
-        .child(label.into())
+        .when(!label.is_empty(), |d| d.child(label))
 }
 
-/// Square icon-only button (gray fill) with a tooltip.
+/// Square icon-only button (gray fill) with a tooltip, as tall as the others.
 fn icon_button(
     t: &Theme,
     id: impl Into<ElementId>,
@@ -282,7 +272,7 @@ fn icon_button(
     let hover = t.fill_hover;
     div()
         .id(id)
-        .size(px(28.0))
+        .size(px(CONTROL_H))
         .flex()
         .flex_none()
         .items_center()
@@ -292,7 +282,17 @@ fn icon_button(
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
         .tooltip(tip(tooltip))
-        .child(icon(glyph, px(16.0), t.text_sub))
+        .child(icon(glyph, px(18.0), t.text_sub))
+}
+
+/// The smaller icon button inside a source row, where four sit beside a name.
+fn row_button(
+    t: &Theme,
+    id: impl Into<ElementId>,
+    glyph: Icon,
+    tooltip: &'static str,
+) -> Stateful<Div> {
+    icon_button(t, id, glyph, tooltip).size(px(28.0))
 }
 
 /// One output in the inspector: icon, name and a status line.
@@ -335,7 +335,7 @@ fn kind_tile(t: &Theme, i: usize, kind: LayoutKind, on: bool) -> Stateful<Div> {
     div()
         .id(("kind", i))
         .flex_1()
-        .h(px(60.0))
+        .h(px(54.0))
         .flex()
         .flex_col()
         .items_center()
@@ -345,7 +345,7 @@ fn kind_tile(t: &Theme, i: usize, kind: LayoutKind, on: bool) -> Stateful<Div> {
         .text_size(size::tiny())
         .text_color(rgb(fg))
         .cursor_pointer()
-        .child(icon(kind_icon(kind), px(24.0), fg))
+        .child(icon(kind_icon(kind), px(22.0), fg))
         .child(kind_label(kind))
         .map(|d| {
             if on {
@@ -461,16 +461,24 @@ fn kind_icon(kind: LayoutKind) -> Icon {
         LayoutKind::Left => Icon::LayoutLeft,
         LayoutKind::Right => Icon::LayoutRight,
         LayoutKind::Grid => Icon::LayoutGrid,
+        LayoutKind::TopLeft => Icon::LayoutTopLeft,
+        LayoutKind::TopRight => Icon::LayoutTopRight,
+        LayoutKind::BottomLeft => Icon::LayoutBottomLeft,
+        LayoutKind::BottomRight => Icon::LayoutBottomRight,
     }
 }
 
 fn kind_label(kind: LayoutKind) -> &'static str {
     match kind {
-        LayoutKind::Bottom => "하단 바",
-        LayoutKind::Top => "상단 바",
-        LayoutKind::Left => "좌측 열",
-        LayoutKind::Right => "우측 열",
+        LayoutKind::TopLeft => "좌측 위",
+        LayoutKind::Top => "상단",
+        LayoutKind::TopRight => "우측 위",
+        LayoutKind::Left => "좌측",
         LayoutKind::Grid => "그리드",
+        LayoutKind::Right => "우측",
+        LayoutKind::BottomLeft => "좌측 아래",
+        LayoutKind::Bottom => "하단",
+        LayoutKind::BottomRight => "우측 아래",
     }
 }
 
@@ -495,7 +503,7 @@ fn describe(status: &SourceStatus) -> (String, &'static str) {
 }
 
 /// Short video-ingest line for a source row, e.g. "수신 60fps · P2P".
-fn describe_ingest(view: &IngestView) -> String {
+fn describe_ingest(view: &IngestView, region: bool) -> String {
     match &view.state {
         IngestState::Connecting => "영상 연결 중…".into(),
         IngestState::Receiving => {
@@ -509,6 +517,8 @@ fn describe_ingest(view: &IngestView) -> String {
                 (PersonState::Matched(s), _) => format!("우선 얼굴 {:.0}% · ", s * 100.0),
                 (PersonState::Searching, _) => "우선 얼굴 안 보임 · ".into(),
                 (PersonState::Unavailable(_), _) => "얼굴 인식 불가 · ".into(),
+                (PersonState::Auto, FaceState::Found) if region => "구역 얼굴 추적 · ".into(),
+                (PersonState::Auto, FaceState::NotFound) if region => "구역에 얼굴 없음 · ".into(),
                 (PersonState::Auto, FaceState::Found) => "얼굴 추적 · ".into(),
                 (PersonState::Auto, FaceState::NotFound) => "얼굴 없음 · ".into(),
                 (PersonState::Auto, FaceState::Unavailable(_)) => "얼굴 감지 불가 · ".into(),
@@ -580,7 +590,7 @@ impl Render for Editor {
             .when(self.renaming.is_some(), |d| {
                 d.child(self.rename_overlay(&t, cx))
             })
-            .when(self.guide, |d| d.child(self.guide_overlay(&t, cx)))
+            .when(self.link.is_some(), |d| d.child(self.link_overlay(&t, cx)))
     }
 }
 
@@ -621,8 +631,6 @@ impl Editor {
             .child(div().flex_1())
             .child(if self.receive {
                 plain_button(t, "stop", "")
-                    .h(px(40.0))
-                    .gap_1p5()
                     .child(icon(Icon::Stop, px(16.0), t.text_sub))
                     .child("중지")
                     .tooltip(tip("방송 받기와 OBS 송출을 멈춰요"))
@@ -636,7 +644,7 @@ impl Editor {
                 segmented(t).children(modes.into_iter().enumerate().map(
                     |(i, (mode, glyph, label))| {
                         segment(t, ("theme", i), Some(glyph), "", self.theme_mode == mode)
-                            .w(px(34.0))
+                            .w(px(CONTROL_H))
                             .px_0()
                             .tooltip(tip(label))
                             .on_click(
@@ -663,10 +671,11 @@ impl Editor {
         let rows = display.iter().enumerate().map(|(i, s)| {
             let slot_no = air.iter().position(|a| a.id == s.id).map(|n| n + 1);
             let selected = self.selected.as_deref() == Some(s.id.as_str());
+            let has_region = self.region(&s.id).is_some();
             let status = self.status_of(&s.id);
             let (mut meta, label) = describe(status);
             if let Some(view) = self.ingest_view(&s.id) {
-                meta = format!("{} · {meta}", describe_ingest(view));
+                meta = format!("{} · {meta}", describe_ingest(view, has_region));
             }
             let (badge_bg, badge_fg) = match status {
                 SourceStatus::Live { .. } | SourceStatus::LoginRequired => (t.live_bg, t.live_fg),
@@ -686,7 +695,7 @@ impl Editor {
                 s.id.clone(),
             );
             let (accent, hover_bg) = (t.accent, t.fill);
-            let has_face = self.has_target(&s.id);
+            let has_face = self.has_target(&s.id) || has_region;
 
             div()
                 .id(("row", i))
@@ -750,21 +759,21 @@ impl Editor {
                         ),
                 )
                 .child(
-                    icon_button(t, ("name", i), Icon::Pencil, "닉네임 바꾸기").on_click(
+                    row_button(t, ("name", i), Icon::Pencil, "닉네임 바꾸기").on_click(
                         cx.listener(move |this, _, window, cx| {
                             this.start_rename(&name_id, window, cx)
                         }),
                     ),
                 )
                 .child(
-                    icon_button(
+                    row_button(
                         t,
                         ("face", i),
                         Icon::FaceScan,
                         if has_face {
-                            "우선 얼굴 정해짐 (눌러서 바꾸기)"
+                            "우선 얼굴·구역 정해짐 (눌러서 바꾸기)"
                         } else {
-                            "우선 얼굴 정하기 (여러 명이 나올 때)"
+                            "우선 얼굴·구역 정하기 (여러 명이 나올 때)"
                         },
                     )
                     .when(has_face, |d| d.bg(rgb(t.accent_weak)))
@@ -774,7 +783,7 @@ impl Editor {
                     })),
                 )
                 .child(
-                    icon_button(
+                    row_button(
                         t,
                         ("vis", i),
                         if s.visible { Icon::Eye } else { Icon::EyeOff },
@@ -787,7 +796,7 @@ impl Editor {
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_visible(&vis_id, cx))),
                 )
                 .child(
-                    icon_button(t, ("del", i), Icon::Close, "소스 삭제").on_click(
+                    row_button(t, ("del", i), Icon::Close, "소스 삭제").on_click(
                         cx.listener(move |this, _, _, cx| this.remove_source(&del_id, cx)),
                     ),
                 )
@@ -1051,44 +1060,7 @@ impl Editor {
                             .font_weight(FontWeight::BOLD)
                             .child("출력 화면"),
                     )
-                    .child(caption(t, "1920×1080 · 투명 배경"))
-                    .child(div().flex_1())
-                    .child(caption(t, "슬롯 크기"))
-                    .child(
-                        segmented(t)
-                            .items_center()
-                            .child(
-                                segment(t, "size-down", Some(Icon::Minus), "", false)
-                                    .w(px(28.0))
-                                    .px_0()
-                                    .tooltip(tip("슬롯 작게"))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.nudge_size(-20.0, cx)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(56.0))
-                                    .flex()
-                                    .justify_center()
-                                    .text_size(size::caption())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if layout.kind == LayoutKind::Grid {
-                                        "자동".to_string()
-                                    } else {
-                                        format!("{}px", layout.slot_size)
-                                    }),
-                            )
-                            .child(
-                                segment(t, "size-up", Some(Icon::Plus), "", false)
-                                    .w(px(28.0))
-                                    .px_0()
-                                    .tooltip(tip("슬롯 크게"))
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.nudge_size(20.0, cx)),
-                                    ),
-                            ),
-                    ),
+                    .child(caption(t, "1920×1080 · 투명 배경")),
             )
             .child(
                 div()
@@ -1121,379 +1093,311 @@ impl Editor {
             )
     }
 
-    fn inspector(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn inspector(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let layout = &self.layout;
-        let kinds = [
-            LayoutKind::Bottom,
-            LayoutKind::Top,
-            LayoutKind::Left,
-            LayoutKind::Right,
-            LayoutKind::Grid,
-        ];
+        let circle = layout.shape == SlotShape::Circle;
         let aspects = [
             Aspect::SQUARE,
             Aspect::FOUR_THREE,
             Aspect::SIXTEEN_NINE,
             Aspect::THREE_FOUR,
         ];
+        let section =
+            |label: &'static str| div().flex().flex_col().gap_2().child(caption(t, label));
 
-        let display = order::sorted(&self.sources, self.sort);
-        let air = order::on_air(&display);
-        let rects = compute(layout, air.len());
-        let selected = self
-            .selected
-            .as_deref()
-            .and_then(|id| air.iter().position(|s| s.id == id))
-            .map(|ix| (air[ix].name.clone(), air[ix].id.clone(), rects[ix]));
+        let board = div().flex().flex_col().gap_1p5().children(
+            LayoutKind::BOARD.chunks(3).enumerate().map(|(row, kinds)| {
+                div()
+                    .flex()
+                    .gap_1p5()
+                    .children(kinds.iter().enumerate().map(|(col, &kind)| {
+                        kind_tile(t, row * 3 + col, kind, layout.kind == kind)
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_kind(kind, cx)))
+                    }))
+            }),
+        );
 
-        card(t)
-            .id("inspector")
-            .w(px(INSPECTOR_W))
-            .flex_none()
+        let size_row = div()
             .flex()
-            .flex_col()
-            .gap_5()
-            .p(px(CARD_PAD))
-            .overflow_y_scroll()
-            .child(heading("레이아웃"))
+            .items_center()
+            .gap_1p5()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(caption(t, "배치"))
-                    .child(div().flex().gap_1p5().children(kinds.into_iter().enumerate().map(
-                        |(i, kind)| {
-                            kind_tile(t, i, kind, layout.kind == kind).on_click(
-                                cx.listener(move |this, _, _, cx| this.set_kind(kind, cx)),
-                            )
-                        },
-                    ))),
+                chip(t, "size-auto", "자동", layout.auto_size)
+                    .tooltip(tip("방송인 수에 맞춰 크기를 정해요"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let on = !this.layout.auto_size;
+                        this.set_auto_size(on, cx)
+                    })),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(caption(t, "모양"))
-                    .child(
-                        segmented(t)
-                            .children(
-                                [(SlotShape::Rect, "사각형"), (SlotShape::Circle, "원형")]
-                                    .into_iter()
-                                    .map(|(shape, label)| {
-                                        segment(t, label, None, label, layout.shape == shape)
-                                            .flex_1()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_shape(shape, cx)
-                                            }))
-                                    }),
-                            ),
+            .child(self.stepper(
+                t,
+                "size",
+                self.size_input.clone(),
+                10.0,
+                Self::nudge_size,
+                cx,
+            ));
+
+        let body =
+            div()
+                .id("inspector")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .p(px(CARD_PAD))
+                .overflow_y_scroll()
+                .child(heading("레이아웃"))
+                .child(section("배치").child(board))
+                .child(
+                    section("슬롯 크기")
+                        .child(size_row)
+                        .when(layout.auto_size, |d| {
+                            d.child(hint(
+                            t,
+                            "방송인이 늘면 작아지고 줄면 커져요. −·+나 숫자를 넣으면 직접 정해요.",
+                        ))
+                        }),
+                )
+                .child(section("슬롯 간격").child(self.stepper(
+                    t,
+                    "gap",
+                    self.gap_input.clone(),
+                    4.0,
+                    Self::nudge_gap,
+                    cx,
+                )))
+                .child(
+                    section("모양").child(
+                        segmented(t).children(
+                            [(SlotShape::Rect, "사각형"), (SlotShape::Circle, "원형")]
+                                .into_iter()
+                                .map(|(shape, label)| {
+                                    segment(t, label, None, label, layout.shape == shape)
+                                        .flex_1()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_shape(shape, cx)
+                                        }))
+                                }),
+                        ),
                     ),
-            )
-            .when(layout.shape == SlotShape::Rect, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(caption(t, "슬롯 비율"))
+                )
+                .child(
+                    section("슬롯 비율")
                         .child(segmented(t).children(aspects.into_iter().enumerate().map(
                             |(i, aspect)| {
+                                // A circle is always 1:1; the other ratios wait for rectangles.
+                                let locked = circle && aspect != Aspect::SQUARE;
+                                let on = if circle {
+                                    aspect == Aspect::SQUARE
+                                } else {
+                                    layout.aspect == aspect
+                                };
                                 segment(
                                     t,
                                     ("aspect", i),
                                     None,
                                     format!("{}:{}", aspect.w, aspect.h),
-                                    layout.aspect == aspect,
+                                    on,
                                 )
                                 .flex_1()
                                 .px_0()
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.set_aspect(aspect, cx)),
-                                )
+                                .map(|d| {
+                                    if locked {
+                                        d.opacity(0.35)
+                                            .cursor_default()
+                                            .tooltip(tip("원형은 1:1만 쓸 수 있어요"))
+                                    } else if circle {
+                                        d
+                                    } else {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_aspect(aspect, cx)
+                                        }))
+                                    }
+                                })
                             },
-                        ))),
+                        )))
+                        .when(circle, |d| d.child(hint(t, "원형은 1:1로만 나가요."))),
                 )
-            })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(caption(t, "이름 표시"))
+                        .child(
+                            switch(t, "names", None, "", layout.names).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    let on = !this.layout.names;
+                                    this.set_names(on, cx)
+                                },
+                            )),
+                        ),
+                )
+                .child(divider(t))
+                .child(self.face_section(t, cx));
+
+        card(t)
+            .w(px(INSPECTOR_W))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(body)
+            .child(self.link_footer(t, cx))
+    }
+
+    /// − [number] + for a canvas-pixel value typed into `input`.
+    fn stepper(
+        &self,
+        t: &Theme,
+        key: &'static str,
+        input: Entity<TextInput>,
+        step: f32,
+        nudge: fn(&mut Self, f32, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                icon_button(t, (key, 0usize), Icon::Minus, "작게")
+                    .on_click(cx.listener(move |this, _, _, cx| nudge(this, -step, cx))),
+            )
+            .child(div().w(px(68.0)).flex_none().child(input))
+            .child(
+                icon_button(t, (key, 1usize), Icon::Plus, "크게")
+                    .on_click(cx.listener(move |this, _, _, cx| nudge(this, step, cx))),
+            )
+            .child(caption(t, "px"))
+    }
+
+    fn face_section(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let layout = &self.layout;
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(caption(t, "이름 표시"))
-                    .child(switch(t, "names", None, "", layout.names).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let on = !this.layout.names;
-                            this.set_names(on, cx)
-                        },
-                    ))),
-            )
-            .child(divider(t))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(icon(Icon::FaceScan, px(20.0), t.text))
-                                    .child(heading("얼굴 맞춤")),
-                            )
-                            .child(switch(t, "face", None, "", self.face_follow).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_face_follow(!this.face_follow, cx)
-                                }),
-                            )),
+                            .gap_2()
+                            .child(icon(Icon::FaceScan, px(20.0), t.text))
+                            .child(heading("얼굴 맞춤")),
                     )
-                    .when(self.face_follow, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(caption(t, "얼굴 크기"))
-                                .child(segmented(t).children(FaceSize::ALL.into_iter().map(
-                                    |size| {
-                                        segment(
-                                            t,
-                                            ("face-size", size as usize),
-                                            None,
-                                            size.label(),
-                                            self.face_size == size,
-                                        )
+                    .child(switch(t, "face", None, "", self.face_follow).on_click(cx.listener(
+                        |this, _, _, cx| this.set_face_follow(!this.face_follow, cx),
+                    ))),
+            )
+            .when(self.face_follow, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(caption(t, "얼굴 크기"))
+                        .child(segmented(t).children(FaceSize::ALL.into_iter().map(|size| {
+                            segment(
+                                t,
+                                ("face-size", size as usize),
+                                None,
+                                size.label(),
+                                self.face_size == size,
+                            )
+                            .flex_1()
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_face_size(size, cx)))
+                        }))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(caption(t, "얼굴이 없을 때"))
+                        .child(segmented(t).children(
+                            [(NoFace::Hide, "숨기기"), (NoFace::Black, "검은 화면")]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (mode, label))| {
+                                    segment(t, ("no-face", i), None, label, layout.no_face == mode)
                                         .flex_1()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_face_size(size, cx)
+                                            this.set_no_face(mode, cx)
                                         }))
-                                    },
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(caption(t, "얼굴이 없을 때"))
-                                .child(segmented(t).children(
-                                    [(NoFace::Hide, "숨기기"), (NoFace::Black, "검은 화면")]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, (mode, label))| {
-                                            segment(
-                                                t,
-                                                ("no-face", i),
-                                                None,
-                                                label,
-                                                layout.no_face == mode,
-                                            )
-                                            .flex_1()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_no_face(mode, cx)
-                                            }))
-                                        }),
-                                )),
-                        )
-                    })
-                    .child(hint(
-                        t,
-                        match (self.face_follow, layout.no_face) {
-                            (true, NoFace::Hide) => {
-                                "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 몇 초 동안 안 보이면 그 슬롯은 출력에서 빠지고 자리는 비워 둬요."
-                            }
-                            (true, NoFace::Black) => {
-                                "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 몇 초 동안 안 보이면 그 슬롯을 검은 화면으로 내보내요."
-                            }
-                            (false, _) => {
-                                "방송 화면 전체를 슬롯 비율에 맞춰 가운데를 잘라 보여줘요."
-                            }
-                        },
-                    )),
-            )
-            .child(divider(t))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(heading("선택한 슬롯"))
-                    .child(match selected {
-                        Some((name, id, r)) => div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .p_4()
-                            .rounded(px(12.0))
-                            .bg(rgb(t.fill))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(icon(Icon::Crop, px(16.0), t.accent))
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(name)),
-                            )
-                            .child(caption(t, format!("ch.sooplive.co.kr/{id}")))
-                            .child(caption(
-                                t,
-                                format!("크롭 출력 {:.0}×{:.0}px", r.w, r.h),
-                            ))
-                            .child(self.person_block(t, &id, cx)),
-                        None => hint(t, "미리보기에서 슬롯을 클릭하세요"),
-                    }),
-            )
-            .child(divider(t))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(heading("출력"))
-                    .child(self.spout_row(t, cx))
-                    .child(
-                        output_row(
-                            t,
-                            Icon::Globe,
-                            "웹 소스",
-                            "http://localhost:7777/out/main".into(),
-                            false,
-                        )
-                        .child(badge("준비 중", t.fill, t.text_muted)),
-                    ),
-            )
+                                }),
+                        )),
+                )
+            })
+            .child(hint(
+                t,
+                match (self.face_follow, layout.no_face) {
+                    (true, NoFace::Hide) => {
+                        "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 몇 초 동안 안 보이면 그 슬롯은 출력에서 빠지고 자리는 비워 둬요."
+                    }
+                    (true, NoFace::Black) => {
+                        "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 몇 초 동안 안 보이면 그 슬롯을 검은 화면으로 내보내요."
+                    }
+                    (false, _) => "방송 화면 전체를 슬롯 비율에 맞춰 가운데를 잘라 보여줘요.",
+                },
+            ))
     }
 
-    /// Spout2 output: status line, on/off switch and how to add it in OBS.
-    fn spout_row(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let (status, sending, failed) = match &self.output_state {
-            None => (
-                "GPU 장치를 만들지 못해 쓸 수 없어요".to_string(),
-                false,
-                true,
-            ),
-            Some(OutputState::Off) => ("꺼짐".to_string(), false, false),
-            Some(OutputState::Starting) => ("준비 중…".to_string(), false, false),
+    /// Spout2 output in one line: (status, sending, failed).
+    fn spout_status(&self) -> (String, bool, bool) {
+        match &self.output_state {
+            None => ("GPU 장치를 만들지 못해 쓸 수 없어요".into(), false, true),
+            Some(OutputState::Off) => ("꺼짐 · 「시작」을 누르면 보내요".into(), false, false),
+            Some(OutputState::Starting) => ("준비 중…".into(), false, false),
             Some(OutputState::Sending {
-                name: _,
-                width,
-                height,
-                fps,
+                width, height, fps, ..
             }) => (
                 if *fps >= 0.5 {
-                    format!("{width}×{height} · {fps:.0}fps")
+                    format!("보내는 중 · {width}×{height} · {fps:.0}fps")
                 } else {
-                    format!("{width}×{height} · 변화 없음")
+                    format!("보내는 중 · {width}×{height} · 변화 없음")
                 },
                 true,
                 false,
             ),
-            Some(OutputState::Failed(e)) => (format!("오류: {e}"), false, true),
-        };
-        let available = self.output_state.is_some();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                output_row(t, Icon::Broadcast, "OBS · Spout2", status.into(), sending)
-                    .when(available, |d| {
-                        d.child(switch(t, "spout", None, "", self.spout).on_click(cx.listener(
-                            |this, _, _, cx| this.set_spout(!this.spout, cx),
-                        )))
-                    })
-                    .when(!available, |d| {
-                        d.child(badge("사용 불가", t.error_bg, t.error))
-                    }),
-            )
-            .when(failed && available, |d| {
-                d.child(hint(t, "5초 뒤에 다시 시도해요.").text_color(rgb(t.error)))
-            })
-            .when(self.spout && available, |d| {
-                // The real name: another program may already use the default.
-                let name = self.sender_label();
-                d.child(hint(
-                    t,
-                    format!(
-                        "OBS에서 소스 추가 → Spout2 Capture → {name} 을 고르고, Composite mode를 Default로 바꿔야 투명·반투명이 적용돼요. (기본값 Opaque는 검은 배경이 돼요.)"
-                    ),
-                ))
-            })
+            Some(OutputState::Failed(e)) => (format!("오류: {e} (5초 뒤 다시 시도)"), false, true),
+        }
     }
 
-    /// Who this slot follows, with buttons to pick a person or go back to auto.
-    fn person_block(&self, t: &Theme, id: &str, cx: &mut Context<Self>) -> Div {
-        let picked = self.has_target(id);
-        let status = match (picked, self.person_state(id)) {
-            (false, _) => "우선 얼굴 없음: 가장 크게 보이는 얼굴".to_string(),
-            (true, Some(PersonState::Matched(s))) => {
-                format!("우선 얼굴 따라가는 중 · 일치 {:.0}%", s * 100.0)
-            }
-            (true, Some(PersonState::Searching)) => {
-                "우선 얼굴이 안 보여서 다른 얼굴을 보여주는 중".to_string()
-            }
-            (true, Some(PersonState::Unavailable(e))) => format!("얼굴 인식 불가: {e}"),
-            (true, _) => "우선 얼굴 따라가기".to_string(),
-        };
-        let (pick_id, clear_id) = (id.to_string(), id.to_string());
+    /// Pinned under the inspector: how the output is doing and the way in
+    /// to connecting OBS.
+    fn link_footer(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let (status, sending, failed) = self.spout_status();
         div()
+            .flex_none()
             .flex()
             .flex_col()
-            .gap_2()
-            .pt_2()
+            .gap_3()
+            .px(px(CARD_PAD))
+            .py(px(16.0))
+            .border_t_1()
+            .border_color(rgb(t.border))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(icon(Icon::Users, px(16.0), t.text_sub))
-                    .child(
-                        div()
-                            .text_size(size::caption())
-                            .text_color(rgb(if picked {
-                                t.accent_weak_text
-                            } else {
-                                t.text_sub
-                            }))
-                            .child(status),
-                    ),
+                output_row(t, Icon::Broadcast, "OBS 출력", status.into(), sending)
+                    .when(failed, |d| d.child(badge("오류", t.error_bg, t.error))),
             )
             .child(
-                div()
-                    .flex()
-                    .gap_1p5()
-                    .child(
-                        weak_button(
-                            t,
-                            "pick-person",
-                            Icon::FaceScan,
-                            if picked {
-                                "다시 정하기"
-                            } else {
-                                "우선 얼굴 정하기"
-                            },
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.open_picker(&pick_id, cx)),
-                        ),
-                    )
-                    .when(picked, |d| {
-                        d.child(plain_button(t, "auto-person", "우선 얼굴 해제").on_click(
-                            cx.listener(move |this, _, _, cx| this.clear_target(&clear_id, cx)),
-                        ))
-                    }),
+                weak_button(t, "open-link", Icon::Broadcast, "연동하기")
+                    .w_full()
+                    .on_click(cx.listener(|this, _, _, cx| this.open_link(cx))),
             )
     }
 
     /// Dialog over everything: a captured frame of the source with its faces
-    /// boxed; clicking one makes that person the one to follow.
+    /// boxed. Clicking one makes that person the one to follow; on the region
+    /// tab, dragging a box limits following to faces inside it.
     fn picker_overlay(&self, t: &Theme, vw: f32, vh: f32, cx: &mut Context<Self>) -> Div {
         let Some(picker) = &self.picker else {
             return div();
@@ -1504,9 +1408,21 @@ impl Editor {
             .find(|s| s.id == picker.id)
             .map_or(picker.id.clone(), |s| s.name.clone());
         let picked = self.has_target(&picker.id);
+        let region_mode = picker.mode == PickMode::Region;
+        // The box being dragged, else the saved one.
+        let region = match picker.drag {
+            Some((a, b)) => Some([
+                a.0.min(b.0),
+                a.1.min(b.1),
+                (a.0 - b.0).abs(),
+                (a.1 - b.1).abs(),
+            ]),
+            None => self.region(&picker.id),
+        };
+        let has_region = self.region(&picker.id).is_some();
         // Frame size that fits the window with the dialog's chrome around it.
         let max_w = (vw - 160.0).clamp(320.0, 960.0);
-        let max_h = (vh - 260.0).max(180.0);
+        let max_h = (vh - 320.0).max(180.0);
         let aspect = picker
             .view
             .as_ref()
@@ -1523,6 +1439,7 @@ impl Editor {
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(i, _)| i)
         });
+        let bounds = picker.bounds.clone();
 
         let frame = div()
             .relative()
@@ -1531,6 +1448,12 @@ impl Editor {
             .rounded(px(12.0))
             .overflow_hidden()
             .bg(rgb(t.fill))
+            // Where the frame ends up on screen, for turning drags into frame positions.
+            .child(
+                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
             .map(|d| match &picker.view {
                 None => d.flex().items_center().justify_center().child(caption(
                     t,
@@ -1543,7 +1466,7 @@ impl Editor {
                 Some(view) => d
                     .child(img(view.image.clone()).absolute().size_full())
                     .children(view.faces.iter().enumerate().map(|(i, f)| {
-                        let usable = f.embedding.is_some();
+                        let usable = f.embedding.is_some() && !region_mode;
                         let current = current_ix == Some(i);
                         let color = if current { t.accent } else { 0xFFFFFF };
                         div()
@@ -1565,12 +1488,11 @@ impl Editor {
                                     .on_click(
                                         cx.listener(move |this, _, _, cx| this.pick_face(i, cx)),
                                     )
+                                    .tooltip(tip("이 얼굴을 우선으로"))
                             })
-                            .tooltip(tip(if usable {
-                                "이 얼굴을 우선으로"
-                            } else {
-                                "얼굴이 작거나 가려져서 알아볼 수 없어요"
-                            }))
+                            .when(!usable && !region_mode, |d| {
+                                d.tooltip(tip("얼굴이 작거나 가려져서 알아볼 수 없어요"))
+                            })
                             .child(
                                 div()
                                     .absolute()
@@ -1592,89 +1514,153 @@ impl Editor {
                                     }),
                             )
                     })),
+            })
+            .when_some(region, |d, [x, y, w, h]| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(x * fw))
+                        .top(px(y * fh))
+                        .w(px(w * fw))
+                        .h(px(h * fh))
+                        .border_2()
+                        .border_color(rgb(t.accent))
+                        .bg(rgba((t.accent << 8) | 0x22))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .h(px(20.0))
+                                .px(px(6.0))
+                                .flex()
+                                .items_center()
+                                .bg(rgb(t.accent))
+                                .text_color(rgb(t.on_accent))
+                                .text_size(size::tiny())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("우선 구역"),
+                        ),
+                )
+            })
+            // Region tab: the whole frame is a drawing surface.
+            .when(region_mode && picker.view.is_some(), |d| {
+                d.cursor_crosshair()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                            this.region_down(e.position, cx)
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                        this.region_move(e.position, cx)
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseUpEvent, _, cx| this.region_up(e.position, cx)),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseUpEvent, _, cx| this.region_up(e.position, cx)),
+                    )
             });
 
         let message: Option<(String, bool)> = match (&picker.error, &picker.view) {
             (Some(e), _) => Some((e.to_string(), true)),
-            (None, Some(v)) if v.error.is_some() => Some((
+            (None, Some(v)) if v.error.is_some() && !region_mode => Some((
                 format!(
                     "얼굴 인식을 쓸 수 없어요: {}",
                     v.error.clone().unwrap_or_default()
                 ),
                 true,
             )),
-            (None, Some(v)) if v.faces.is_empty() => {
-                Some(("얼굴을 찾지 못했어요. 다시 캡처해 보세요.".into(), false))
-            }
+            (None, Some(v)) if v.faces.is_empty() && !region_mode => Some((
+                "얼굴을 찾지 못했어요. 다시 캡처하거나 「우선 구역」으로 찾을 곳을 정해 보세요."
+                    .into(),
+                false,
+            )),
             _ => None,
         };
 
-        div()
-            .absolute()
-            .inset_0()
+        let tabs = segmented(t).w(px(260.0)).children(
+            [
+                (PickMode::Face, "우선 얼굴"),
+                (PickMode::Region, "우선 구역"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mode, label))| {
+                segment(t, ("pick-mode", i), None, label, picker.mode == mode)
+                    .flex_1()
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_pick_mode(mode, cx)))
+            }),
+        );
+
+        let id = picker.id.clone();
+        let actions = div()
             .flex()
             .items_center()
-            .justify_center()
-            .bg(rgba(0x00000066))
-            .occlude()
+            .gap_2()
+            .child(div().flex_1().min_w_0().child(hint(
+                t,
+                if region_mode {
+                    "따라갈 사람이 있는 곳을 끌어서 상자로 정하세요. 그 안의 얼굴만 더 자세히 찾아 따라가고, 밖의 얼굴은 쓰지 않아요."
+                } else {
+                    "먼저 보여줄 사람의 얼굴을 누르세요. 그 사람이 보이면 그 얼굴을, 안 보이면 다른 얼굴을 따라가요."
+                },
+            )))
+            .when(region_mode && has_region, |d| {
+                let id = id.clone();
+                d.child(plain_button(t, "region-clear", "구역 지우기").on_click(
+                    cx.listener(move |this, _, _, cx| this.clear_region(&id, cx)),
+                ))
+            })
+            .when(!region_mode && picked, |d| {
+                let id = id.clone();
+                d.child(plain_button(t, "picker-auto", "우선 얼굴 해제").on_click(
+                    cx.listener(move |this, _, _, cx| this.clear_target(&id, cx)),
+                ))
+            })
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .p_6()
-                    .rounded(px(16.0))
-                    .bg(rgb(t.surface))
-                    .shadow_2xl()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(icon(Icon::Users, px(22.0), t.text))
-                            .child(
-                                div()
-                                    .text_size(size::title())
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("우선 얼굴 정하기"),
-                            )
-                            .child(caption(t, name))
-                            .child(div().flex_1())
-                            .child(icon_button(t, "picker-close", Icon::Close, "닫기").on_click(
-                                cx.listener(|this, _, _, cx| this.close_picker(cx)),
-                            )),
-                    )
-                    .child(frame)
-                    .when_some(message, |d, (text, error)| {
-                        d.child(
+                weak_button(t, "picker-retake", Icon::Refresh, "다시 캡처")
+                    .on_click(cx.listener(|this, _, _, cx| this.recapture(cx))),
+            );
+
+        Self::dialog(
+            t,
+            fw + 48.0,
+            div()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon(Icon::Users, px(22.0), t.text))
+                        .child(
                             div()
-                                .text_size(size::caption())
-                                .text_color(rgb(if error { t.error } else { t.text_muted }))
-                                .child(text),
+                                .text_size(size::title())
+                                .font_weight(FontWeight::BOLD)
+                                .child("우선 얼굴 · 구역"),
                         )
-                    })
-                    .child(
+                        .child(caption(t, name))
+                        .child(div().flex_1())
+                        .child(
+                            icon_button(t, "picker-close", Icon::Close, "닫기")
+                                .on_click(cx.listener(|this, _, _, cx| this.close_picker(cx))),
+                        ),
+                )
+                .child(tabs)
+                .child(frame)
+                .when_some(message, |d, (text, error)| {
+                    d.child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().child(hint(
-                                t,
-                                "먼저 보여줄 사람의 얼굴을 누르세요. 그 사람이 보이면 그 얼굴을, 안 보이면 다른 얼굴을 따라가요.",
-                            )))
-                            .when(picked, |d| {
-                                let id = picker.id.clone();
-                                d.child(plain_button(t, "picker-auto", "우선 얼굴 해제").on_click(
-                                    cx.listener(move |this, _, _, cx| this.clear_target(&id, cx)),
-                                ))
-                            })
-                            .child(
-                                weak_button(t, "picker-retake", Icon::Refresh, "다시 캡처")
-                                    .on_click(cx.listener(|this, _, _, cx| this.recapture(cx))),
-                            ),
-                    ),
-            )
+                            .text_size(size::caption())
+                            .text_color(rgb(if error { t.error } else { t.text_muted }))
+                            .child(text),
+                    )
+                })
+                .child(actions),
+        )
     }
 
     /// Dimmed layer over the window with `content` in a centred dialog card.
@@ -1876,121 +1862,244 @@ impl Editor {
         }
     }
 
-    /// How to get crewcam into OBS, shown when starting.
-    fn guide_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let steps: [(&str, String); 4] = [
-            (
-                "방송인 추가",
-                "왼쪽 소스의 「+ 추가」를 누르고 방송국 URL이나 아이디를 넣어요. 방송 중인 사람만 화면에 나와요."
-                    .into(),
-            ),
-            (
-                "OBS에 소스 추가",
-                format!(
-                    "OBS 소스 목록의 「+」 → 「Spout2 Capture」 → Spout Senders에서 「{}」을 골라요.",
-                    self.sender_label()
-                ),
-            ),
-            (
-                "투명 배경 켜기",
-                "같은 속성 창에서 Composite mode를 「Default」로 바꿔요. 기본값(Opaque)이면 배경이 검게 나와요."
-                    .into(),
-            ),
-            (
-                "얼굴 설정",
-                "여러 명이 나오는 방송은 소스 줄의 얼굴 버튼으로 우선 얼굴을 정해요. 얼굴이 안 보이는 슬롯을 숨길지 검은 화면으로 둘지는 오른쪽 「얼굴 맞춤」에서 골라요."
-                    .into(),
-            ),
-        ];
+    /// How to get crewcam into OBS: pick a method, then its steps. Opens
+    /// from 「연동하기」 and, unless turned off, when starting.
+    fn link_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let link = self.link.unwrap_or(Link::Spout);
         let accent = t.accent;
-        Self::dialog(
-            t,
-            520.0,
+        let method =
+            |i: usize, which: Link, glyph: Icon, title: &'static str, sub: &'static str| {
+                let on = link == which;
+                let hover = t.fill_hover;
+                div()
+                    .id(("link", i))
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_3()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .cursor_pointer()
+                    .map(|d| {
+                        if on {
+                            d.bg(rgb(t.accent_weak)).border_color(rgb(accent))
+                        } else {
+                            d.bg(rgb(t.fill))
+                                .border_color(transparent_black())
+                                .hover(move |s| s.bg(rgb(hover)))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_link(which, cx)))
+                    .child(if on {
+                        icon_tile(glyph, t.surface, accent)
+                    } else {
+                        icon_tile(glyph, t.surface, t.text_sub)
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if on { t.accent_weak_text } else { t.text }))
+                                    .child(title),
+                            )
+                            .child(hint(t, sub)),
+                    )
+            };
+
+        let step = |i: usize, title: &'static str, body: String| {
             div()
-                .child(Self::dialog_title(
-                    t,
-                    Icon::Play,
-                    "시작했어요",
-                    icon_button(t, "guide-close", Icon::Close, "닫기")
-                        .on_click(cx.listener(|this, _, _, cx| this.close_guide(cx))),
-                ))
-                .child(caption(
-                    t,
-                    "방송을 받아 OBS로 보내는 중이에요. OBS에 이렇게 추가하세요.",
-                ))
-                .children(steps.into_iter().enumerate().map(|(i, (title, body))| {
+                .flex()
+                .gap_3()
+                .child(
                     div()
+                        .size(px(24.0))
+                        .flex_none()
                         .flex()
-                        .gap_3()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(t.accent_weak))
+                        .text_color(rgb(accent))
+                        .text_size(size::caption())
+                        .font_weight(FontWeight::BOLD)
+                        .child((i + 1).to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                         .child(
                             div()
-                                .size(px(24.0))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(rgb(t.accent_weak))
-                                .text_color(rgb(accent))
                                 .text_size(size::caption())
-                                .font_weight(FontWeight::BOLD)
-                                .child((i + 1).to_string()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                                .child(
-                                    div()
-                                        .text_size(size::caption())
-                                        .text_color(rgb(t.text_sub))
-                                        .line_height(px(20.0))
-                                        .child(body),
-                                ),
-                        )
-                }))
+                                .text_color(rgb(t.text_sub))
+                                .line_height(px(20.0))
+                                .child(body),
+                        ),
+                )
+        };
+
+        let body = match link {
+            Link::Spout => {
+                let (status, sending, failed) = self.spout_status();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded(px(12.0))
+                            .bg(rgb(t.fill))
+                            .child(
+                                output_row(t, Icon::Broadcast, "지금 상태", status.into(), sending)
+                                    .when(failed, |d| d.child(badge("오류", t.error_bg, t.error))),
+                            ),
+                    )
+                    .child(step(
+                        0,
+                        "Spout2 플러그인",
+                        "OBS 소스 목록에 「Spout2 Capture」가 없으면 obs-spout2-plugin을 먼저 설치하고 OBS를 다시 켜요."
+                            .into(),
+                    ))
+                    .child(step(
+                        1,
+                        "소스 추가",
+                        format!(
+                            "OBS 소스 목록의 「+」 → 「Spout2 Capture」 → Spout Senders에서 「{}」을 골라요.",
+                            self.sender_label()
+                        ),
+                    ))
+                    .child(step(
+                        2,
+                        "투명 배경 켜기",
+                        "같은 속성 창에서 Composite mode를 「Default」로 바꿔요. 기본값(Opaque)이면 배경이 검게 나와요."
+                            .into(),
+                    ))
+                    .child(step(
+                        3,
+                        "화면 맞추기",
+                        "소스는 1920×1080이에요. 캔버스가 같은 크기면 그대로 두고, 다르면 소스를 우클릭 → 변환 → 화면에 맞추기."
+                            .into(),
+                    ))
+            }
+            Link::Web => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded(px(12.0))
+                .bg(rgb(t.fill))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .id("skip-guide")
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_skip_guide(cx)))
-                                .child(
-                                    div()
-                                        .size(px(18.0))
-                                        .rounded(px(5.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .map(|d| {
-                                            if self.skip_guide {
-                                                d.bg(rgb(accent)).child(icon(
-                                                    Icon::Check,
-                                                    px(14.0),
-                                                    t.on_accent,
-                                                ))
-                                            } else {
-                                                d.border_1().border_color(rgb(t.text_faint))
-                                            }
-                                        }),
-                                )
-                                .child(caption(t, "다음부터 보지 않기")),
-                        )
+                        .child(icon(Icon::Globe, px(18.0), t.text_sub))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("아직 준비 중이에요"))
+                        .child(badge("준비 중", t.surface, t.text_muted)),
+                )
+                .child(
+                    div()
+                        .text_size(size::caption())
+                        .text_color(rgb(t.text_sub))
+                        .line_height(px(20.0))
+                        .child("OBS 「브라우저」 소스에 crewcam 주소를 넣어 연결하는 방식이에요. 다른 PC의 OBS나 Spout2 플러그인을 못 쓰는 환경을 위한 것인데, 아직 crewcam이 화면을 웹으로 내보내지 못해요."),
+                )
+                .child(hint(
+                    t,
+                    "지금은 같은 PC의 OBS라면 Spout2로 연결하세요. 지연이 가장 적고 투명 배경도 그대로 나가요.",
+                )),
+        };
+
+        Self::dialog(
+            t,
+            560.0,
+            div()
+                .child(Self::dialog_title(
+                    t,
+                    Icon::Broadcast,
+                    "OBS 연동하기",
+                    icon_button(t, "link-close", Icon::Close, "닫기")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_link(cx))),
+                ))
+                .when(self.link_on_start, |d| {
+                    d.child(caption(
+                        t,
+                        "방송을 받아 OBS로 보내기 시작했어요. 연결 방법을 골라요.",
+                    ))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(method(
+                            0,
+                            Link::Spout,
+                            Icon::Broadcast,
+                            "Spout2",
+                            "같은 PC의 OBS · 추천",
+                        ))
+                        .child(method(
+                            1,
+                            Link::Web,
+                            Icon::Globe,
+                            "웹 브라우저 소스",
+                            "주소로 연결 · 준비 중",
+                        )),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(self.link_on_start, |d| {
+                            d.child(
+                                div()
+                                    .id("skip-guide")
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.toggle_skip_guide(cx)),
+                                    )
+                                    .child(
+                                        div()
+                                            .size(px(18.0))
+                                            .rounded(px(5.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .map(|d| {
+                                                if self.skip_guide {
+                                                    d.bg(rgb(accent)).child(icon(
+                                                        Icon::Check,
+                                                        px(14.0),
+                                                        t.on_accent,
+                                                    ))
+                                                } else {
+                                                    d.border_1().border_color(rgb(t.text_faint))
+                                                }
+                                            }),
+                                    )
+                                    .child(caption(t, "시작할 때 다시 보지 않기")),
+                            )
+                        })
                         .child(div().flex_1())
                         .child(
-                            primary_button(t, "guide-ok", Icon::Check, "확인")
-                                .on_click(cx.listener(|this, _, _, cx| this.close_guide(cx))),
+                            primary_button(t, "link-ok", Icon::Check, "확인")
+                                .on_click(cx.listener(|this, _, _, cx| this.close_link(cx))),
                         ),
                 ),
         )

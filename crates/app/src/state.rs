@@ -27,6 +27,8 @@ pub struct Saved {
     pub spout: bool,
     /// Picked person per source: their face feature (SFace, 128 numbers).
     pub targets: HashMap<String, Vec<f32>>,
+    /// Priority region per source: x, y, w, h normalized to its video frame.
+    pub regions: HashMap<String, [f32; 4]>,
     /// Don't show the how-to when starting.
     pub skip_guide: bool,
 }
@@ -44,6 +46,7 @@ impl Default for Saved {
             face_size: FaceSize::Medium,
             spout: true,
             targets: HashMap::new(),
+            regions: HashMap::new(),
             skip_guide: false,
         }
     }

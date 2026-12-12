@@ -79,6 +79,10 @@ pub struct TextInput {
     pub theme: Theme,
     /// Icon shown before the text.
     pub leading: Option<Icon>,
+    /// Smaller field for a number in a toolbar.
+    pub compact: bool,
+    /// Typed in since the text was last set from outside.
+    edited: bool,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -97,6 +101,8 @@ impl TextInput {
             is_selecting: false,
             theme,
             leading: None,
+            compact: false,
+            edited: false,
         }
     }
 
@@ -104,8 +110,14 @@ impl TextInput {
         self.content.to_string()
     }
 
+    /// Whether the user typed in it since the text was last set or cleared.
+    pub fn is_editing(&self) -> bool {
+        self.edited
+    }
+
     /// Replaces the text and selects all of it, ready to be typed over.
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.edited = false;
         self.content = text.into();
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
@@ -113,7 +125,18 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Replaces the text without selecting it, for a field that displays a value.
+    pub fn show(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.content = text.into();
+        self.selected_range = self.content.len()..self.content.len();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.edited = false;
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.edited = false;
         self.content = "".into();
         self.selected_range = 0..0;
         self.selection_reversed = false;
@@ -419,6 +442,7 @@ impl EntityInputHandler for TextInput {
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
+        self.edited = true;
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
@@ -443,6 +467,7 @@ impl EntityInputHandler for TextInput {
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
+        self.edited = true;
         self.marked_range =
             (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         let insertion_start_utf16 = self.offset_to_utf16(range.start);
@@ -695,10 +720,10 @@ impl Render for TextInput {
         div()
             .flex()
             .items_center()
-            .h(px(40.0))
-            .px(px(14.0))
+            .h(px(if self.compact { 30.0 } else { 40.0 }))
+            .px(px(if self.compact { 8.0 } else { 14.0 }))
             .w_full()
-            .rounded(px(10.0))
+            .rounded(px(if self.compact { 8.0 } else { 10.0 }))
             // Toss input: gray fill, no border until focused.
             .border(px(1.5))
             .border_color(if focused {
@@ -708,7 +733,11 @@ impl Render for TextInput {
             })
             .bg(rgb(if focused { t.surface } else { t.fill }))
             .text_color(rgb(t.text))
-            .text_size(crate::theme::size::body())
+            .text_size(if self.compact {
+                crate::theme::size::caption()
+            } else {
+                crate::theme::size::body()
+            })
             .gap_2()
             .when_some(self.leading, |d, i| {
                 d.child(icon(

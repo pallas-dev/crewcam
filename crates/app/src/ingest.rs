@@ -12,7 +12,8 @@ use crewcam_decode::{
     nv12_to_bgra_scaled,
 };
 use crewcam_face::{
-    DETECT_WIDTH, Embedder, Embedding, FaceDetector, Framing, Image, Rect, SAME_PERSON, Tracker,
+    DETECT_WIDTH, Embedder, Embedding, Face, FaceDetector, Framing, Image, Rect, SAME_PERSON,
+    Tracker,
 };
 use crewcam_output::{Output, SENDER_NAME};
 use crewcam_source_soop::{
@@ -184,6 +185,8 @@ pub struct Ingest {
     output: Option<Arc<Output>>,
     /// Picked person per source, kept across worker restarts.
     targets: HashMap<String, Embedding>,
+    /// Priority region per source, likewise.
+    regions: HashMap<String, Rect>,
 }
 
 impl Drop for Ingest {
@@ -215,6 +218,21 @@ impl Ingest {
             gpu,
             output,
             targets: HashMap::new(),
+            regions: HashMap::new(),
+        }
+    }
+
+    /// Only follows faces inside `region` (normalized frame coordinates) of
+    /// `id`, looking there more closely; `None` searches the whole frame.
+    pub fn set_region(&mut self, id: &str, region: Option<Rect>) {
+        match region {
+            Some(r) => self.regions.insert(id.to_string(), r),
+            None => self.regions.remove(id),
+        };
+        if let Some(w) = self.workers.get(id)
+            && let Ok(mut r) = w.person.region.lock()
+        {
+            *r = region;
         }
     }
 
@@ -272,6 +290,7 @@ impl Ingest {
             }
             let person = PersonCtl {
                 target: Mutex::new(self.targets.get(id).cloned()),
+                region: Mutex::new(self.regions.get(id).copied()),
                 want_snapshot: AtomicBool::new(false),
             };
             let worker = Worker {
@@ -370,6 +389,9 @@ struct DetectJob {
     small: Image,
     /// `EMBED_WIDTH` copy, when faces should be identified this time.
     big: Option<Image>,
+    /// The priority region cut out at up to `DETECT_WIDTH`, so small faces
+    /// in it get more pixels than in `small`.
+    zoom: Option<(Image, Rect)>,
     /// Frame time (seconds since the worker started).
     t: f64,
     /// Publish a picker snapshot of this frame.
@@ -384,6 +406,8 @@ type DetectResult = Arc<Mutex<Option<(Vec<Rect>, f64)>>>;
 pub struct PersonCtl {
     /// Feature of the picked person; `None` follows whoever is biggest.
     target: Mutex<Option<Embedding>>,
+    /// Priority region: only faces centred in it are followed.
+    region: Mutex<Option<Rect>>,
     /// The editor wants a snapshot to pick from.
     want_snapshot: AtomicBool,
 }
@@ -391,6 +415,10 @@ pub struct PersonCtl {
 impl PersonCtl {
     fn target(&self) -> Option<Embedding> {
         self.target.lock().ok().and_then(|t| t.clone())
+    }
+
+    fn region(&self) -> Option<Rect> {
+        self.region.lock().ok().and_then(|r| *r)
     }
 
     fn has_target(&self) -> bool {
@@ -515,9 +543,23 @@ fn detect_loop(
 
     // Ends when the worker drops its sender.
     for job in jobs {
-        let Ok(faces) = detector.detect_faces(&job.small) else {
+        let Ok(mut faces) = detector.detect_faces(&job.small) else {
             continue;
         };
+        // A second, closer look inside the priority region.
+        if let Some((image, region)) = &job.zoom
+            && let Ok(near) = detector.detect_faces(image)
+        {
+            faces = merge_zoomed(faces, near, *region);
+        }
+        let region = person.region();
+        // Faces outside the region never get followed; a snapshot keeps them
+        // all so anyone can still be picked.
+        if !job.snapshot
+            && let Some(r) = region
+        {
+            faces.retain(|f| in_region(r, f.rect));
+        }
         let target = person.target();
 
         // Identify faces when the frame comes with a big copy.
@@ -570,6 +612,16 @@ fn detect_loop(
                 s.snapshot_seq += 1;
             }
         }
+        let (faces, identified) = match region.filter(|_| job.snapshot) {
+            Some(r) => {
+                let keep: Vec<bool> = faces.iter().map(|f| in_region(r, f.rect)).collect();
+                (
+                    only(faces, &keep),
+                    identified.map(|i| i.map(|e| only(e, &keep))),
+                )
+            }
+            None => (faces, identified),
+        };
 
         let follow: Vec<Rect> = match &target {
             None => {
@@ -630,6 +682,50 @@ fn detect_loop(
             *r = Some((follow, job.t));
         }
     }
+}
+
+/// Whether a face (its centre) is inside the priority region.
+fn in_region(region: Rect, face: Rect) -> bool {
+    let (x, y) = face.center();
+    x >= region.x && x <= region.x + region.w && y >= region.y && y <= region.y + region.h
+}
+
+/// The items of `v` whose `keep` is true.
+fn only<T>(v: Vec<T>, keep: &[bool]) -> Vec<T> {
+    v.into_iter()
+        .zip(keep)
+        .filter_map(|(x, &k)| k.then_some(x))
+        .collect()
+}
+
+/// Adds faces found in the zoomed-in `region` (coordinates of that cut-out)
+/// to the whole-frame ones. Where both found the same face, the closer look
+/// wins. Largest first, like the detector's own results.
+fn merge_zoomed(whole: Vec<Face>, near: Vec<Face>, region: Rect) -> Vec<Face> {
+    let to_frame = |x: f32, y: f32| [region.x + x * region.w, region.y + y * region.h];
+    let mut faces: Vec<Face> = near
+        .into_iter()
+        .map(|f| {
+            let [x, y] = to_frame(f.rect.x, f.rect.y);
+            Face {
+                rect: Rect {
+                    x,
+                    y,
+                    w: f.rect.w * region.w,
+                    h: f.rect.h * region.h,
+                },
+                score: f.score,
+                landmarks: f.landmarks.map(|l| l.map(|[x, y]| to_frame(x, y))),
+            }
+        })
+        .collect();
+    let rest: Vec<Face> = whole
+        .into_iter()
+        .filter(|w| faces.iter().all(|z| z.rect.iou(&w.rect) < 0.3))
+        .collect();
+    faces.extend(rest);
+    faces.sort_by(|a, b| b.rect.area().total_cmp(&a.rect.area()));
+    faces
 }
 
 /// Which of `rects` (largest first) to identify this time. A snapshot takes all
@@ -1008,9 +1104,32 @@ fn send_detection(ctx: &WorkerCtx, fw: &FaceWorker, follow: &mut Follow, frame: 
             bgra,
         }
     };
+    // The region at full resolution, up to twice enlarged but no wider than
+    // the detector input.
+    let zoom = ctx.person.region().and_then(|r| {
+        let (fw, fh) = (frame.width as f32, frame.height as f32);
+        let px = PixelRect {
+            x: (r.x * fw) as u32,
+            y: (r.y * fh) as u32,
+            w: (r.w * fw).round() as u32,
+            h: (r.h * fh).round() as u32,
+        };
+        if px.w < 16 || px.h < 16 {
+            return None;
+        }
+        let width = (px.w * 2).min(DETECT_WIDTH);
+        let height = ((width as f32 * px.h as f32 / px.w as f32).round() as u32).max(1);
+        let image = Image {
+            width,
+            height,
+            bgra: nv12_crop_to_bgra(frame, px, width, height),
+        };
+        Some((image, r))
+    });
     let job = DetectJob {
         small: image(DETECT_WIDTH),
         big: identify.then(|| image(EMBED_WIDTH)),
+        zoom,
         t,
         snapshot,
     };
@@ -1099,6 +1218,38 @@ mod tests {
             assert!(chosen[5], "round {round}");
             assert_eq!(chosen.iter().filter(|&&c| c).count(), MAX_IDENTIFY);
         }
+    }
+
+    #[test]
+    fn zoomed_faces_land_in_frame_coordinates_and_replace_duplicates() {
+        let region = Rect {
+            x: 0.5,
+            y: 0.5,
+            w: 0.5,
+            h: 0.5,
+        };
+        let at = |x, y, w, h| Face {
+            rect: Rect { x, y, w, h },
+            score: 0.9,
+            landmarks: Some([[0.5, 0.5]; 5]),
+        };
+        // Seen in both: once in the frame, once larger in the cut-out.
+        let whole = vec![at(0.6, 0.6, 0.1, 0.1), at(0.1, 0.1, 0.05, 0.05)];
+        let near = vec![at(0.2, 0.2, 0.2, 0.2), at(0.8, 0.8, 0.1, 0.1)];
+        let faces = merge_zoomed(whole, near, region);
+        assert_eq!(faces.len(), 3, "the duplicate is dropped");
+        assert_eq!(
+            faces[0].rect,
+            Rect {
+                x: 0.6,
+                y: 0.6,
+                w: 0.1,
+                h: 0.1
+            }
+        );
+        assert_eq!(faces[0].landmarks.unwrap()[0], [0.75, 0.75]);
+        let inside: Vec<bool> = faces.iter().map(|f| in_region(region, f.rect)).collect();
+        assert_eq!(inside, [true, true, false]);
     }
 
     #[test]
