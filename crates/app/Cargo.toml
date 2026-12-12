@@ -18,8 +18,10 @@ image = { version = "0.25", default-features = false }
 raw-window-handle = "0.6"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 unicode-segmentation = "1.14.0"
 tray-icon = { version = "0.28", default-features = false }
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "gzip"] }
 
 [dependencies.windows]
 version = "0.62.2"

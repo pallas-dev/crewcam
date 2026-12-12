@@ -7,6 +7,7 @@ use crate::{
     state::{self, FaceSize, Faces, Saved, Sharpen},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
+    update,
 };
 use crewcam_decode::PreviewFrame;
 use crewcam_face::Rect as FaceRect;
@@ -139,6 +140,12 @@ pub struct Editor {
     pub soop_missing: bool,
     /// 「다시 확인」 looked and still did not find it.
     pub soop_still_missing: bool,
+    /// A newer release on GitHub; its dialog is open while set.
+    pub update: Option<update::Release>,
+    /// The update is being downloaded.
+    pub updating: bool,
+    /// Why the last update attempt failed.
+    pub update_error: Option<String>,
     /// Native window handle, for hiding to the tray and back.
     hwnd: Option<isize>,
     tray: Option<Tray>,
@@ -265,6 +272,9 @@ impl Editor {
             close_prompt: false,
             soop_missing: false,
             soop_still_missing: false,
+            update: None,
+            updating: false,
+            update_error: None,
             hwnd: None,
             tray: None,
             show_requests: None,
@@ -299,6 +309,7 @@ impl Editor {
         editor.start_refresh_loop(cx);
         editor.start_preview_loop(cx);
         editor.check_soop(false, cx);
+        editor.check_update(cx);
         editor
     }
 
@@ -911,6 +922,71 @@ impl Editor {
             .ok();
         })
         .detach();
+    }
+
+    /// Asks GitHub for a newer release off the UI thread; offers it if
+    /// there is one. Failures (offline, rate limit) are only logged.
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async { update::newer() })
+                .await;
+            match found {
+                Ok(Some(release)) => {
+                    this.update(cx, |this, cx| {
+                        this.update = Some(release);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("update check: {e}"),
+            }
+        })
+        .detach();
+    }
+
+    /// 「업데이트」: installs the new version and quits, or for a copy not
+    /// installed by Setup opens the release page.
+    pub fn start_update(&mut self, cx: &mut Context<Self>) {
+        let Some(release) = self.update.clone() else {
+            return;
+        };
+        if !update::installed() {
+            cx.open_url(&release.page);
+            self.update = None;
+            cx.notify();
+            return;
+        }
+        self.updating = true;
+        self.update_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { update::install(&release) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                // Setup is running: get out of its way.
+                Ok(()) => this.quit(cx),
+                Err(e) => {
+                    this.updating = false;
+                    this.update_error = Some(e);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn dismiss_update(&mut self, cx: &mut Context<Self>) {
+        if !self.updating {
+            self.update = None;
+            self.update_error = None;
+            cx.notify();
+        }
     }
 
     pub fn close_soop_guide(&mut self, cx: &mut Context<Self>) {

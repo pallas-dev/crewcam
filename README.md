@@ -6,7 +6,7 @@
 
 ## 설치
 
-[Releases](https://github.com/pallas-dev/crewcam/releases)에서 `crewcam-<버전>-windows-x64-setup.exe`를 받아 실행합니다. 관리자 권한 없이 내 계정에만 설치되고(`%LOCALAPPDATA%\Programs\crewcam`), 시작 메뉴에 생기며, 「설정 → 앱」에서 제거할 수 있습니다. 새 버전 설치 파일을 실행하면 그대로 업데이트되고 설정은 유지됩니다. 설치 없이 쓰려면 `crewcam-<버전>-windows-x64.zip`을 풀어 `crewcam.exe`를 실행하세요.
+[Releases](https://github.com/pallas-dev/crewcam/releases)에서 `crewcam-<버전>-windows-x64-setup.exe`를 받아 실행합니다. 관리자 권한 없이 내 계정에만 설치되고(`%LOCALAPPDATA%\Programs\crewcam`), 시작 메뉴에 생기며, 「설정 → 앱」에서 제거할 수 있습니다. 새 버전이 나오면 crewcam을 켤 때 「새 버전이 나왔어요」 창이 떠서 「업데이트」 한 번으로 받아 설치하고 다시 켜집니다(GitHub Releases의 설치 파일을 SHA-256으로 확인한 뒤 실행). 설정은 유지됩니다. 설치 없이 쓰려면 `crewcam-<버전>-windows-x64.zip`을 풀어 `crewcam.exe`를 실행하세요.
 
 - Windows 10 / 11 (64비트)
 - [SOOP Live](https://www.sooplive.co.kr) 설치 (그리드 런처로 방송을 받습니다. 꺼져 있으면 자동 실행)

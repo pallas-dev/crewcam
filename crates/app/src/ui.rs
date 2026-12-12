@@ -585,6 +585,9 @@ impl Render for Editor {
                 d.child(self.rename_overlay(&t, cx))
             })
             .when(self.link_open, |d| d.child(self.link_overlay(&t, cx)))
+            .when(self.update.is_some(), |d| {
+                d.child(self.update_overlay(&t, cx))
+            })
             .when(self.soop_missing, |d| d.child(self.soop_overlay(&t, cx)))
             .when(self.close_prompt, |d| d.child(self.close_overlay(&t, cx)))
     }
@@ -1890,6 +1893,92 @@ impl Editor {
 
     /// How to receive crewcam in a broadcast program over Spout2. Opens
     /// from 「연동하기」 and, unless turned off, when starting.
+    /// Offers a newer release found on GitHub at start.
+    fn update_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let Some(release) = &self.update else {
+            return div();
+        };
+        let installed = crate::update::installed();
+        let body = if self.updating {
+            "새 버전을 받는 중이에요. 다 받으면 crewcam이 잠깐 꺼졌다가 새 버전으로 다시 켜져요."
+                .to_string()
+        } else if installed {
+            format!(
+                "지금 버전은 {}이에요. 업데이트를 누르면 새 버전을 받아 설치하고 다시 켜요. 설정은 그대로예요.",
+                crate::update::CURRENT
+            )
+        } else {
+            format!(
+                "지금 버전은 {}이에요. 설치 파일로 설치한 crewcam이 아니라서 자동으로 바꿀 수 없어요. 릴리스 페이지에서 새 버전을 받아 주세요.",
+                crate::update::CURRENT
+            )
+        };
+        Self::dialog(
+            t,
+            440.0,
+            div()
+                .child(Self::dialog_title(
+                    t,
+                    Icon::Refresh,
+                    "새 버전이 나왔어요",
+                    icon_button(t, "update-close", Icon::Close, "나중에")
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_update(cx))),
+                ))
+                .child(
+                    div()
+                        .text_size(size::body())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("crewcam {}", release.version)),
+                )
+                .child(
+                    div()
+                        .text_size(size::caption())
+                        .text_color(rgb(t.text_sub))
+                        .line_height(px(20.0))
+                        .child(body),
+                )
+                .when_some(self.update_error.clone(), |d, e| {
+                    d.child(
+                        div()
+                            .text_size(size::caption())
+                            .text_color(rgb(t.error))
+                            .child(format!("업데이트하지 못했어요: {e}")),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1())
+                        .when(!self.updating, |d| {
+                            d.child(
+                                plain_button(t, "update-later", "나중에").on_click(
+                                    cx.listener(|this, _, _, cx| this.dismiss_update(cx)),
+                                ),
+                            )
+                        })
+                        .child(
+                            primary_button(
+                                t,
+                                "update-now",
+                                Icon::Refresh,
+                                if self.updating {
+                                    "받는 중…"
+                                } else if installed {
+                                    "업데이트"
+                                } else {
+                                    "릴리스 페이지 열기"
+                                },
+                            )
+                            .when(!self.updating, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| this.start_update(cx)))
+                            }),
+                        ),
+                ),
+        )
+    }
+
     /// Shown at start when SOOP Live is not installed: crewcam receives
     /// broadcasts through it, so nothing plays without it.
     fn soop_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {

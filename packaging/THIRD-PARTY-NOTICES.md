@@ -1916,6 +1916,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - sha1 0.11.0 (https://github.com/RustCrypto/hashes)
+- sha2 0.11.3 (https://github.com/RustCrypto/hashes)
 
 ```
 Copyright (c) 2016-2026 The RustCrypto Project Developers
@@ -3571,7 +3572,7 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- crewcam-face 0.1.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-face 0.1.1 (https://github.com/pallas-dev/crewcam)
 
 ```
 MIT License
@@ -3690,11 +3691,11 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- crewcam 0.1.0 (https://github.com/pallas-dev/crewcam)
-- crewcam-decode 0.1.0 (https://github.com/pallas-dev/crewcam)
-- crewcam-layout 0.1.0 (https://github.com/pallas-dev/crewcam)
-- crewcam-output 0.1.0 (https://github.com/pallas-dev/crewcam)
-- crewcam-source-soop 0.1.0 (https://github.com/pallas-dev/crewcam)
+- crewcam 0.1.1 (https://github.com/pallas-dev/crewcam)
+- crewcam-decode 0.1.1 (https://github.com/pallas-dev/crewcam)
+- crewcam-layout 0.1.1 (https://github.com/pallas-dev/crewcam)
+- crewcam-output 0.1.1 (https://github.com/pallas-dev/crewcam)
+- crewcam-source-soop 0.1.1 (https://github.com/pallas-dev/crewcam)
 - accesskit 0.24.1 (https://github.com/AccessKit/accesskit)
 - accesskit_consumer 0.38.0 (https://github.com/AccessKit/accesskit)
 - accesskit_windows 0.34.0 (https://github.com/AccessKit/accesskit)
@@ -4645,7 +4646,7 @@ SOFTWARE.
 ## MIT License
 
 Used by:
-- crewcam-face 0.1.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-face 0.1.1 (https://github.com/pallas-dev/crewcam)
 
 ```
 anime_face_detect_v1.4_n.onnx is face_detect_v1.4_n/model.onnx from

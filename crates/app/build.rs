@@ -14,8 +14,8 @@ fn main() {
         // Task Manager and the "open with" list show FileDescription.
         .set("FileDescription", "crewcam")
         .set("ProductName", "crewcam")
-        .set("CompanyName", "pallas-dev")
-        .set("LegalCopyright", "Copyright © 2026 pallas-dev")
+        .set("CompanyName", "pallas")
+        .set("LegalCopyright", "Copyright © 2026 pallas")
         .set("OriginalFilename", "crewcam.exe")
         .set("InternalName", "crewcam")
         .set(

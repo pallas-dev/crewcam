@@ -10,6 +10,7 @@ mod state;
 mod text_input;
 mod theme;
 mod ui;
+mod update;
 
 use editor::Editor;
 use gpui::{
