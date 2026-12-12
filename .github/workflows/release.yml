@@ -3,9 +3,10 @@
 #
 #   git tag v0.1.0 && git push origin v0.1.0
 #
-# The tag must match workspace.package.version in Cargo.toml. Run it by
-# hand (Actions → Release → Run workflow) to only build: the files are
-# then attached to the run as an artifact, and no release is made.
+# The tag must match workspace.package.version in Cargo.toml. It can also
+# be run by hand (Actions → Release → Run workflow): on a branch it only
+# builds and attaches the files to the run as an artifact; on a tag it
+# publishes (or refreshes) that tag's release as well.
 name: Release
 
 on:
