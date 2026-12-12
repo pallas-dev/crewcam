@@ -3,7 +3,7 @@
 use crate::{
     assets::Icon,
     ingest::{FaceState, Ingest, IngestState, Stats},
-    state::{self, FaceSize, Faces, Saved},
+    state::{self, FaceSize, Faces, Saved, Sharpen},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
 };
@@ -131,6 +131,7 @@ pub struct Editor {
     pub receive: bool,
     pub face_follow: bool,
     pub face_size: FaceSize,
+    pub sharpen: Sharpen,
     /// Spout2 output switched on.
     pub spout: bool,
     /// What the Spout2 output last reported; `None` without a GPU device.
@@ -247,6 +248,7 @@ impl Editor {
             receive: saved.receive,
             face_follow: saved.face_follow,
             face_size: saved.face_size,
+            sharpen: saved.sharpen,
             spout: saved.spout,
             output_state: None,
             regions: saved.regions,
@@ -295,6 +297,7 @@ impl Editor {
             receive: self.receive,
             face_follow: self.face_follow,
             face_size: self.face_size,
+            sharpen: self.sharpen,
             spout: self.spout,
             regions: self.regions.clone(),
             fixed: self.fixed.clone(),
@@ -384,6 +387,7 @@ impl Editor {
                 NoFace::Hide => Faceless::Hide,
                 NoFace::Black => Faceless::Black,
             },
+            sharpen: self.sharpen.amount(),
         });
         output.set_enabled(self.spout);
     }
@@ -596,6 +600,11 @@ impl Editor {
 
     pub fn set_face_size(&mut self, size: FaceSize, cx: &mut Context<Self>) {
         self.face_size = size;
+        self.changed(cx);
+    }
+
+    pub fn set_sharpen(&mut self, sharpen: Sharpen, cx: &mut Context<Self>) {
+        self.sharpen = sharpen;
         self.changed(cx);
     }
 

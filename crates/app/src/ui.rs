@@ -8,7 +8,7 @@ use crate::{
     assets::{Icon, LOGO, icon},
     editor::{Editor, IngestView, Link, REFRESH_EVERY, SourceStatus},
     ingest::{FaceState, IngestState},
-    state::{FaceSize, Faces},
+    state::{FaceSize, Faces, Sharpen},
     text_input::TextInput,
     theme::{Theme, ThemeMode, font, size},
 };
@@ -1254,6 +1254,31 @@ impl Editor {
                                 },
                             )),
                         ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(caption(t, "선명도"))
+                        .child(segmented(t).children(Sharpen::ALL.into_iter().map(|s| {
+                            segment(
+                                t,
+                                ("sharpen", s as usize),
+                                None,
+                                s.label(),
+                                self.sharpen == s,
+                            )
+                            .flex_1()
+                            .tooltip(tip(match s {
+                                Sharpen::Off => "방송 화면 그대로 보내요",
+                                Sharpen::Low => "작은 웹캠을 키울 때 흐려지는 걸 살짝 보정해요",
+                                Sharpen::High => {
+                                    "더 또렷하게. 화질이 낮은 방송은 노이즈가 도드라질 수 있어요"
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_sharpen(s, cx)))
+                        }))),
                 )
                 .child(divider(t))
                 .child(self.face_section(t, cx));

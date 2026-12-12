@@ -92,6 +92,7 @@ fn main() {
             Shape::Rect
         },
         faceless: Faceless::Black,
+        sharpen: 0.3,
     });
     output.set_enabled(true);
     let black = std::env::args().nth(3).as_deref() == Some("black");

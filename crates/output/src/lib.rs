@@ -81,6 +81,8 @@ pub struct Layout {
     pub slots: Vec<Slot>,
     pub shape: Shape,
     pub faceless: Faceless,
+    /// Contrast-adaptive sharpening of the video, 0 (off) to 1.
+    pub sharpen: f32,
 }
 
 impl Default for Layout {
@@ -91,6 +93,7 @@ impl Default for Layout {
             slots: Vec::new(),
             shape: Shape::Rect,
             faceless: Faceless::Hide,
+            sharpen: 0.0,
         }
     }
 }
@@ -487,6 +490,7 @@ fn render_loop(inner: Arc<Inner>) {
                         circle,
                         label: slot.label.clone(),
                         source,
+                        sharpen: layout.sharpen,
                     })
                 })
                 .collect();

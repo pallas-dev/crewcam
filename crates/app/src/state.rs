@@ -27,6 +27,8 @@ pub struct Saved {
     /// Crop each slot around the broadcaster's face.
     pub face_follow: bool,
     pub face_size: FaceSize,
+    /// Sharpening of the output video.
+    pub sharpen: Sharpen,
     /// Publish the composited canvas as a Spout2 sender for OBS.
     pub spout: bool,
     /// Priority region per source: x, y, w, h normalized to its video frame.
@@ -50,6 +52,7 @@ impl Default for Saved {
             receive: true,
             face_follow: true,
             face_size: FaceSize::Medium,
+            sharpen: Sharpen::default(),
             spout: true,
             regions: HashMap::new(),
             fixed: HashSet::new(),
@@ -120,6 +123,37 @@ impl FaceSize {
             FaceSize::Small => "작게",
             FaceSize::Medium => "보통",
             FaceSize::Large => "크게",
+        }
+    }
+}
+
+/// Sharpening of the output, mostly for webcams enlarged to fill a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sharpen {
+    Off,
+    #[default]
+    Low,
+    High,
+}
+
+impl Sharpen {
+    pub const ALL: [Sharpen; 3] = [Sharpen::Off, Sharpen::Low, Sharpen::High];
+
+    /// Strength handed to the compositor, 0 (off) to 1.
+    pub fn amount(self) -> f32 {
+        match self {
+            Sharpen::Off => 0.0,
+            Sharpen::Low => 0.3,
+            Sharpen::High => 1.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sharpen::Off => "끄기",
+            Sharpen::Low => "약하게",
+            Sharpen::High => "강하게",
         }
     }
 }

@@ -34,6 +34,7 @@ cbuffer Slot : register(b0) {
     float4 dst; // x0, y0, x1, y1 in clip space
     float4 src; // u0, v0, u1, v1
     float4 params; // x: 1 for a circle, yz: slot size in pixels, w: 1 for solid black
+    float4 extra; // x: sharpening, 0 (off) to 1
 };
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float2 local : TEXCOORD1; };
 VOut vs(uint id : SV_VertexID) {
@@ -52,9 +53,6 @@ float3 to_rgb(float y, float2 c) {
     y = (y - 16.0 / 255.0) * (255.0 / 219.0);
     c = (c - 128.0 / 255.0) * (255.0 / 224.0);
     return saturate(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x));
-}
-float3 rgb(float2 uv) {
-    return to_rgb(texY.SampleLevel(samp, uv, 0), texUV.SampleLevel(samp, uv, 0));
 }
 // Catmull-Rom bicubic in nine bilinear taps (the 4x4 kernel folded so the
 // middle two taps per axis share one bilinear fetch). Sharper than bilinear
@@ -112,23 +110,47 @@ float4 ps(VOut i) : SV_Target {
     // Source texels per output pixel along each axis.
     float2 dx = ddx(i.uv), dy = ddy(i.uv);
     float2 step = float2(length(dx * size), length(dy * size));
-    float3 c;
+    float y;
+    float2 chroma;
     if (max(step.x, step.y) <= 1.0) {
         // Enlarging (or 1:1): bicubic.
-        c = to_rgb(bicubic_y(i.uv, size), bicubic_uv(i.uv, size * 0.5));
+        y = bicubic_y(i.uv, size);
+        chroma = bicubic_uv(i.uv, size * 0.5);
     } else {
         // Shrinking: average an n x n grid over the pixel's footprint, so
         // large crops in small slots do not shimmer.
         int n = (int)clamp(ceil(max(step.x, step.y)), 2.0, 6.0);
-        c = 0;
+        y = 0;
+        chroma = 0;
         [loop] for (int a = 0; a < n; a++) {
             [loop] for (int b = 0; b < n; b++) {
                 float2 o = (float2(a, b) + 0.5) / n - 0.5;
-                c += rgb(i.uv + dx * o.x + dy * o.y);
+                float2 p = i.uv + dx * o.x + dy * o.y;
+                y += texY.SampleLevel(samp, p, 0);
+                chroma += texUV.SampleLevel(samp, p, 0);
             }
         }
-        c /= n * n;
+        y /= n * n;
+        chroma /= n * n;
     }
+    if (extra.x > 0.0) {
+        // Contrast-adaptive sharpening (after AMD's CAS) on luma, one source
+        // texel (or one output pixel when shrinking) out: strong where the
+        // picture is flat and soft, gentle on edges that are already crisp,
+        // so it does not ring.
+        float2 ex = float2(max(1.0, step.x) / size.x, 0);
+        float2 ey = float2(0, max(1.0, step.y) / size.y);
+        float l = texY.SampleLevel(samp, i.uv - ex, 0);
+        float r = texY.SampleLevel(samp, i.uv + ex, 0);
+        float u = texY.SampleLevel(samp, i.uv - ey, 0);
+        float d = texY.SampleLevel(samp, i.uv + ey, 0);
+        float mn = min(y, min(min(l, r), min(u, d)));
+        float mx = max(y, max(max(l, r), max(u, d)));
+        float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+        float k = -amp / lerp(8.0, 5.0, saturate(extra.x));
+        y = saturate((y + k * (l + r + u + d)) / (1.0 + 4.0 * k));
+    }
+    float3 c = to_rgb(y, chroma);
     float alpha = 1.0;
     if (params.x > 0.5) {
         // Anti-aliased circle inscribed in the slot.
@@ -308,6 +330,8 @@ pub struct Draw {
     pub label: Option<String>,
     /// The frame to crop; `None` fills the slot with black.
     pub source: Option<SourceTexture>,
+    /// Contrast-adaptive sharpening, 0 (off) to 1.
+    pub sharpen: f32,
 }
 
 #[repr(C)]
@@ -315,6 +339,7 @@ struct SlotConstants {
     dst: [f32; 4],
     src: [f32; 4],
     params: [f32; 4],
+    extra: [f32; 4],
 }
 
 struct Target {
@@ -519,6 +544,7 @@ impl Compositor {
                         h,
                         if d.source.is_some() { 0.0 } else { 1.0 },
                     ],
+                    extra: [d.sharpen, 0.0, 0.0, 0.0],
                 };
                 if !self.set_constants(c) {
                     continue;
@@ -555,6 +581,7 @@ impl Compositor {
                         dst,
                         src: [0.0, 0.0, 1.0, 1.0],
                         params: [0.0; 4],
+                        extra: [0.0; 4],
                     };
                     if self.set_constants(c) {
                         ctx.PSSetShaderResources(2, Some(&[Some(view)]));
