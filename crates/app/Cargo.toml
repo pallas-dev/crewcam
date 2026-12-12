@@ -1,6 +1,6 @@
 [package]
 name = "crewcam"
-description = "SOOP 합방 방송인들의 얼굴만 잘라 OBS에 한 화면으로 보내는 오버레이"
+description = "SOOP 합방 방송인들의 얼굴만 잘라 방송 프로그램에 한 화면으로 보내는 오버레이"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

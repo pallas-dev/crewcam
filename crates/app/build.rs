@@ -20,7 +20,7 @@ fn main() {
         .set("InternalName", "crewcam")
         .set(
             "Comments",
-            "SOOP 합방 방송인들의 얼굴만 잘라 OBS에 한 화면으로 보내는 오버레이",
+            "SOOP 합방 방송인들의 얼굴만 잘라 방송 프로그램에 한 화면으로 보내는 오버레이",
         )
         // Korean (Korea).
         .set_language(0x0412);
