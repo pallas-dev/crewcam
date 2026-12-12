@@ -234,6 +234,8 @@ struct Inner {
     enabled: AtomicBool,
     stop: AtomicBool,
     state: Mutex<OutputState>,
+    /// How much each source's crop was enlarged to fill its slot, last frame.
+    zoom: Mutex<HashMap<String, f32>>,
 }
 
 pub struct Output {
@@ -260,6 +262,7 @@ impl Output {
             enabled: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             state: Mutex::new(OutputState::Off),
+            zoom: Mutex::default(),
         });
         let worker = inner.clone();
         let thread = thread::Builder::new()
@@ -311,6 +314,12 @@ impl Output {
             .lock()
             .map(|s| s.clone())
             .unwrap_or(OutputState::Off)
+    }
+
+    /// How many times larger than the original pixels `source` is drawn
+    /// (above 1 means enlarged, so softer), while it is on air.
+    pub fn zoom(&self, source: &str) -> Option<f32> {
+        self.inner.zoom.lock().ok()?.get(source).copied()
     }
 
     /// Whether `source` is shown, so workers can skip work otherwise.
@@ -407,6 +416,9 @@ fn render_loop(inner: Arc<Inner>) {
             // Dropping the sender unregisters it from Spout.
             sender = None;
             set_state(&inner, OutputState::Off);
+            if let Ok(mut z) = inner.zoom.lock() {
+                z.clear();
+            }
             thread::sleep(Duration::from_millis(100));
             continue;
         }
@@ -453,6 +465,7 @@ fn render_loop(inner: Arc<Inner>) {
 
         if inner.dirty.swap(false, Ordering::Relaxed) {
             let circle = layout.shape == Shape::Circle;
+            let mut zoom = HashMap::new();
             let draws: Vec<Draw> = layout
                 .slots
                 .iter()
@@ -464,6 +477,10 @@ fn render_loop(inner: Arc<Inner>) {
                         _ if layout.faceless == Faceless::Black => ([0.0, 0.0, 1.0, 1.0], None),
                         _ => return None,
                     };
+                    if let Some(t) = &source {
+                        let dst = [slot.x, slot.y, slot.w, slot.h];
+                        zoom.insert(slot.source.clone(), slot_zoom(dst, crop, t.height));
+                    }
                     Some(Draw {
                         dst: [slot.x, slot.y, slot.w, slot.h],
                         crop,
@@ -473,6 +490,9 @@ fn render_loop(inner: Arc<Inner>) {
                     })
                 })
                 .collect();
+            if let Ok(mut z) = inner.zoom.lock() {
+                *z = zoom;
+            }
             let (Some(c), Some(s)) = (compositor.as_mut(), sender.as_mut()) else {
                 continue;
             };
@@ -510,9 +530,22 @@ fn render_loop(inner: Arc<Inner>) {
     }
 }
 
+/// Output pixels per source pixel for a slot of `dst` (canvas x, y, w, h)
+/// showing `crop` (normalized) of a frame `frame_h` pixels tall.
+fn slot_zoom(dst: [f32; 4], crop: [f32; 4], frame_h: u32) -> f32 {
+    dst[3] / (crop[3] * frame_h as f32).max(1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_compares_slot_and_source_pixels() {
+        // A 470 px slot showing a fifth of a 1080p frame (216 px) is ~2.2x.
+        let z = slot_zoom([0.0, 0.0, 470.0, 470.0], [0.4, 0.4, 0.2, 0.2], 1080);
+        assert!((z - 470.0 / 216.0).abs() < 1e-4);
+    }
 
     const DELAY: f64 = 0.2;
     /// pts of frame `i` at 60 fps, in 100 ns units.

@@ -1,7 +1,7 @@
 //! GPU compositor: draws each source's crop into its slot on a transparent
 //! BGRA canvas. Sources stay NV12 on the GPU; the pixel shader converts
-//! BT.709 limited-range YUV to RGB and averages four taps per pixel so
-//! downscaled crops stay smooth.
+//! BT.709 limited-range YUV to RGB, enlarges crops with Catmull-Rom bicubic
+//! and box-filters shrunk ones so they stay smooth.
 
 use crate::labels::{self, Labels};
 use crewcam_decode::{GpuFrame, Nv12};
@@ -48,24 +48,96 @@ Texture2D<float> texY : register(t0);
 Texture2D<float2> texUV : register(t1);
 Texture2D<float4> texLabel : register(t2);
 SamplerState samp : register(s0);
-float3 rgb(float2 uv) {
-    float y = (texY.Sample(samp, uv) - 16.0 / 255.0) * (255.0 / 219.0);
-    float2 c = (texUV.Sample(samp, uv) - 128.0 / 255.0) * (255.0 / 224.0);
+float3 to_rgb(float y, float2 c) {
+    y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+    c = (c - 128.0 / 255.0) * (255.0 / 224.0);
     return saturate(float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x));
 }
+float3 rgb(float2 uv) {
+    return to_rgb(texY.SampleLevel(samp, uv, 0), texUV.SampleLevel(samp, uv, 0));
+}
+// Catmull-Rom bicubic in nine bilinear taps (the 4x4 kernel folded so the
+// middle two taps per axis share one bilinear fetch). Sharper than bilinear
+// when a small part of the frame is enlarged to fill a slot.
+struct Taps { float2 p0, p12, p3, w0, w12, w3; };
+Taps catmull(float2 uv, float2 size) {
+    float2 s = uv * size;
+    float2 p1 = floor(s - 0.5) + 0.5;
+    float2 f = s - p1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    Taps t;
+    t.w0 = w0;
+    t.w12 = w1 + w2;
+    t.w3 = w3;
+    t.p0 = (p1 - 1.0) / size;
+    t.p12 = (p1 + w2 / t.w12) / size;
+    t.p3 = (p1 + 2.0) / size;
+    return t;
+}
+float bicubic_y(float2 uv, float2 size) {
+    Taps t = catmull(uv, size);
+    float r = 0;
+    r += (texY.SampleLevel(samp, float2(t.p0.x, t.p0.y), 0) * t.w0.x
+        + texY.SampleLevel(samp, float2(t.p12.x, t.p0.y), 0) * t.w12.x
+        + texY.SampleLevel(samp, float2(t.p3.x, t.p0.y), 0) * t.w3.x) * t.w0.y;
+    r += (texY.SampleLevel(samp, float2(t.p0.x, t.p12.y), 0) * t.w0.x
+        + texY.SampleLevel(samp, float2(t.p12.x, t.p12.y), 0) * t.w12.x
+        + texY.SampleLevel(samp, float2(t.p3.x, t.p12.y), 0) * t.w3.x) * t.w12.y;
+    r += (texY.SampleLevel(samp, float2(t.p0.x, t.p3.y), 0) * t.w0.x
+        + texY.SampleLevel(samp, float2(t.p12.x, t.p3.y), 0) * t.w12.x
+        + texY.SampleLevel(samp, float2(t.p3.x, t.p3.y), 0) * t.w3.x) * t.w3.y;
+    return r;
+}
+float2 bicubic_uv(float2 uv, float2 size) {
+    Taps t = catmull(uv, size);
+    float2 r = 0;
+    r += (texUV.SampleLevel(samp, float2(t.p0.x, t.p0.y), 0) * t.w0.x
+        + texUV.SampleLevel(samp, float2(t.p12.x, t.p0.y), 0) * t.w12.x
+        + texUV.SampleLevel(samp, float2(t.p3.x, t.p0.y), 0) * t.w3.x) * t.w0.y;
+    r += (texUV.SampleLevel(samp, float2(t.p0.x, t.p12.y), 0) * t.w0.x
+        + texUV.SampleLevel(samp, float2(t.p12.x, t.p12.y), 0) * t.w12.x
+        + texUV.SampleLevel(samp, float2(t.p3.x, t.p12.y), 0) * t.w3.x) * t.w12.y;
+    r += (texUV.SampleLevel(samp, float2(t.p0.x, t.p3.y), 0) * t.w0.x
+        + texUV.SampleLevel(samp, float2(t.p12.x, t.p3.y), 0) * t.w12.x
+        + texUV.SampleLevel(samp, float2(t.p3.x, t.p3.y), 0) * t.w3.x) * t.w3.y;
+    return r;
+}
 float4 ps(VOut i) : SV_Target {
-    float2 dx = ddx(i.uv) * 0.25;
-    float2 dy = ddy(i.uv) * 0.25;
-    float3 c = rgb(i.uv - dx - dy) + rgb(i.uv + dx - dy) + rgb(i.uv - dx + dy) + rgb(i.uv + dx + dy);
-    float a = 1.0;
+    float w, h;
+    texY.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    // Source texels per output pixel along each axis.
+    float2 dx = ddx(i.uv), dy = ddy(i.uv);
+    float2 step = float2(length(dx * size), length(dy * size));
+    float3 c;
+    if (max(step.x, step.y) <= 1.0) {
+        // Enlarging (or 1:1): bicubic.
+        c = to_rgb(bicubic_y(i.uv, size), bicubic_uv(i.uv, size * 0.5));
+    } else {
+        // Shrinking: average an n x n grid over the pixel's footprint, so
+        // large crops in small slots do not shimmer.
+        int n = (int)clamp(ceil(max(step.x, step.y)), 2.0, 6.0);
+        c = 0;
+        [loop] for (int a = 0; a < n; a++) {
+            [loop] for (int b = 0; b < n; b++) {
+                float2 o = (float2(a, b) + 0.5) / n - 0.5;
+                c += rgb(i.uv + dx * o.x + dy * o.y);
+            }
+        }
+        c /= n * n;
+    }
+    float alpha = 1.0;
     if (params.x > 0.5) {
         // Anti-aliased circle inscribed in the slot.
         float2 p = (i.local - 0.5) * params.yz;
-        a = saturate(min(params.y, params.z) * 0.5 - length(p) + 0.5);
-        clip(a - 0.001);
+        alpha = saturate(min(params.y, params.z) * 0.5 - length(p) + 0.5);
+        clip(alpha - 0.001);
     }
     // Straight (not premultiplied) alpha, as OBS blends by default.
-    return float4(params.w > 0.5 ? float3(0, 0, 0) : c * 0.25, a);
+    return float4(params.w > 0.5 ? float3(0, 0, 0) : c, alpha);
 }
 float4 ps_label(VOut i) : SV_Target {
     float4 c = texLabel.Sample(samp, i.uv);

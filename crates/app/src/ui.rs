@@ -492,6 +492,9 @@ fn describe(status: &SourceStatus) -> (String, &'static str) {
     }
 }
 
+/// From this much enlargement on, a slot looks noticeably soft.
+const SOFT_ZOOM: f32 = 1.5;
+
 /// Short video-ingest line for a source row, e.g. "수신 60fps · P2P".
 fn describe_ingest(view: &IngestView, region: bool) -> String {
     match &view.state {
@@ -671,6 +674,9 @@ impl Editor {
             let (mut meta, label) = describe(status);
             if let Some(view) = self.ingest_view(&s.id) {
                 meta = format!("{} · {meta}", describe_ingest(view, has_region));
+            }
+            if let Some(z) = self.zoom(&s.id).filter(|&z| z >= SOFT_ZOOM) {
+                meta = format!("{z:.1}배 확대 · {meta}");
             }
             let (badge_bg, badge_fg) = match status {
                 SourceStatus::Live { .. } | SourceStatus::LoginRequired => (t.live_bg, t.live_fg),
@@ -1064,7 +1070,19 @@ impl Editor {
                             .font_weight(FontWeight::BOLD)
                             .child("출력 화면"),
                     )
-                    .child(caption(t, "1920×1080 · 투명 배경")),
+                    .child(caption(t, "1920×1080 · 투명 배경"))
+                    .when_some(self.max_zoom().filter(|&z| z >= SOFT_ZOOM), |d, z| {
+                        d.child(div().flex_1()).child(
+                            div()
+                                .id("zoom-warn")
+                                .text_size(size::caption())
+                                .text_color(rgb(t.warn))
+                                .child(format!("원본보다 {z:.1}배 키워서 흐려요"))
+                                .tooltip(tip(
+                                    "방송 화면에서 얼굴 부분이 작아서 늘려 보내고 있어요. 슬롯 크기를 줄이거나 얼굴 크기를 「작게」로 하면 선명해져요.",
+                                )),
+                        )
+                    }),
             )
             .child(
                 div()

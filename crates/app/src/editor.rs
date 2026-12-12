@@ -599,6 +599,20 @@ impl Editor {
         self.changed(cx);
     }
 
+    /// How many times `id` is enlarged on the output (above 1 is softer than
+    /// the broadcast), while it is on air.
+    pub fn zoom(&self, id: &str) -> Option<f32> {
+        self.ingest.output()?.zoom(id)
+    }
+
+    /// The most any source on air is enlarged.
+    pub fn max_zoom(&self) -> Option<f32> {
+        self.sources
+            .iter()
+            .filter_map(|s| self.zoom(&s.id))
+            .max_by(f32::total_cmp)
+    }
+
     pub fn ingest_view(&self, id: &str) -> Option<&IngestView> {
         self.ingest_views.get(id)
     }
