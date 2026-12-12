@@ -398,6 +398,20 @@ impl SpoutSender {
         }
         true
     }
+
+    /// Signals a new frame without changing the picture, so receivers see a
+    /// steady frame rate while nothing on the canvas moves.
+    pub fn repeat(&mut self) -> bool {
+        let Some(_g) = lock_mutex(self.access, LOCK_TIMEOUT_MS) else {
+            return false;
+        };
+        unsafe {
+            if WaitForSingleObject(self.count, 0) == WAIT_OBJECT_0 {
+                let _ = ReleaseSemaphore(self.count, 2, None);
+            }
+        }
+        true
+    }
 }
 
 impl Drop for SpoutSender {

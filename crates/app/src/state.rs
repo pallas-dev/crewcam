@@ -24,13 +24,9 @@ pub struct Saved {
     pub next_seq: u64,
     /// Receive video for live sources through the SOOP Grid agent.
     pub receive: bool,
-    /// Crop each slot around the broadcaster's face.
-    pub face_follow: bool,
     pub face_size: FaceSize,
     /// Sharpening of the output video.
     pub sharpen: Sharpen,
-    /// What closing the window does.
-    pub on_close: OnClose,
     /// Publish the composited canvas as a Spout2 sender for OBS.
     pub spout: bool,
     /// Priority region per source: x, y, w, h normalized to its video frame.
@@ -52,10 +48,8 @@ impl Default for Saved {
             theme: ThemeMode::System,
             next_seq: 0,
             receive: true,
-            face_follow: true,
             face_size: FaceSize::Medium,
             sharpen: Sharpen::default(),
-            on_close: OnClose::default(),
             spout: true,
             regions: HashMap::new(),
             fixed: HashSet::new(),
@@ -157,30 +151,6 @@ impl Sharpen {
             Sharpen::Off => "끄기",
             Sharpen::Low => "약하게",
             Sharpen::High => "강하게",
-        }
-    }
-}
-
-/// What closing the window does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OnClose {
-    /// Ask each time: to the tray or quit.
-    #[default]
-    Ask,
-    /// Hide the window; crewcam keeps sending from the tray.
-    Tray,
-    Quit,
-}
-
-impl OnClose {
-    pub const ALL: [OnClose; 3] = [OnClose::Ask, OnClose::Tray, OnClose::Quit];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            OnClose::Ask => "묻기",
-            OnClose::Tray => "트레이로",
-            OnClose::Quit => "종료",
         }
     }
 }
@@ -287,7 +257,6 @@ mod tests {
         assert_eq!(s.layout.aspect, Aspect::FOUR_THREE);
         assert_eq!(s.layout.shape, SlotShape::Rect);
         assert!(s.layout.names);
-        assert!(!s.face_follow);
     }
 
     #[test]

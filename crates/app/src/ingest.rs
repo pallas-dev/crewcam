@@ -2,7 +2,7 @@
 //!
 //! Each worker joins the broadcast through the SOOP Grid agent, decodes every
 //! video frame on the GPU and publishes a BGRA preview a few times a second.
-//! With face following on, a helper thread runs face detection a few times a
+//! A helper thread runs face detection a few times a
 //! second on a small copy of the frame, and the preview is the
 //! face-following crop taken from the full-resolution frame. Workers
 //! reconnect on their own until stopped.
@@ -68,7 +68,8 @@ pub enum FaceState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stats {
-    /// Video frames per second received.
+    /// The broadcast's frame rate, from the timestamps of the frames
+    /// received in the last second (steady even when they arrive in bursts).
     pub fps: f32,
     /// Received bitrate, Mbit/s.
     pub mbps: f32,
@@ -128,7 +129,6 @@ pub type SharedHandle = Arc<Mutex<Shared>>;
 pub struct Settings {
     /// Slot aspect ratio (w / h) as `f32` bits.
     aspect: AtomicU32,
-    face_follow: AtomicBool,
     /// [`Framing::face_height`] as `f32` bits.
     face_height: AtomicU32,
 }
@@ -137,26 +137,20 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             aspect: AtomicU32::new(1f32.to_bits()),
-            face_follow: AtomicBool::new(true),
             face_height: AtomicU32::new(Framing::default().face_height.to_bits()),
         }
     }
 }
 
 impl Settings {
-    pub fn set(&self, aspect: f32, face_follow: bool, face_height: f32) {
+    pub fn set(&self, aspect: f32, face_height: f32) {
         self.aspect.store(aspect.to_bits(), Ordering::Relaxed);
-        self.face_follow.store(face_follow, Ordering::Relaxed);
         self.face_height
             .store(face_height.to_bits(), Ordering::Relaxed);
     }
 
     fn aspect(&self) -> f32 {
         f32::from_bits(self.aspect.load(Ordering::Relaxed))
-    }
-
-    fn face_follow(&self) -> bool {
-        self.face_follow.load(Ordering::Relaxed)
     }
 
     fn face_height(&self) -> f32 {
@@ -622,15 +616,12 @@ fn agent_ports(ports: &Mutex<Option<AgentPorts>>) -> Result<AgentPorts, String> 
 /// Per-session framing state.
 struct Follow {
     tracker: Tracker,
-    /// Used while face following is off: never fed, so it always gives
-    /// the centered crop (what the preview's cover fit shows).
-    center: Tracker,
     /// Time of the last detection fed to the tracker.
     fed: f64,
     last_sent: Option<Instant>,
     /// Crop of the latest decoded frame, normalized.
     crop: Rect,
-    /// Whether the slot is on air: hidden while face following finds nobody.
+    /// Whether the slot is on air: hidden while no face is in view.
     shown: bool,
 }
 
@@ -638,7 +629,6 @@ impl Default for Follow {
     fn default() -> Self {
         Self {
             tracker: Tracker::default(),
-            center: Tracker::default(),
             fed: f64::NEG_INFINITY,
             last_sent: None,
             crop: Rect::FULL,
@@ -699,6 +689,7 @@ fn session(
     let mut started = false; // decoding starts at a keyframe
     let mut last_preview = Instant::now() - PREVIEW_INTERVAL;
     let (mut window_start, mut frames, mut bytes) = (Instant::now(), 0u32, 0usize);
+    let mut rate = FrameRate::default();
     let mut p2p = None;
     let mut resolution = None;
 
@@ -716,6 +707,7 @@ fn session(
                         continue;
                     }
                     frames += 1;
+                    rate.push(f.pts);
                     if f.kind == FrameKind::VideoKey {
                         started = true;
                         if resolution.is_none() {
@@ -727,9 +719,7 @@ fn session(
                     if !started {
                         continue;
                     }
-                    let face_needed = ctx.settings.face_follow()
-                        || ctx.person.want_snapshot.load(Ordering::Relaxed);
-                    if face_needed && face.is_none() {
+                    if face.is_none() {
                         *face = FaceWorker::start(ctx);
                     }
                     let face = face.as_ref();
@@ -817,7 +807,7 @@ fn session(
                 .as_ref()
                 .and_then(|f| f.status.lock().ok()?.clone()?.ok());
             ctx.update(|s| {
-                s.stats.fps = frames as f32 / secs;
+                s.stats.fps = rate.fps().unwrap_or(frames as f32 / secs);
                 s.stats.mbps = bytes as f32 * 8.0 / secs / 1e6;
                 s.stats.p2p = p2p;
                 s.stats.resolution = resolution;
@@ -831,12 +821,43 @@ fn session(
     Ok(Outcome::Stopped)
 }
 
+/// Frame rate from presentation timestamps: frames arrive in bursts and in
+/// decode order (B-frames go back in time), so the rate is taken from the
+/// gaps between neighbouring timestamps. Gaps well above the typical one
+/// (a dropped frame, a restart) are left out, and the rest are averaged:
+/// SOOP stamps whole milliseconds, so 60 fps comes as 17, 17, 16 ms.
+#[derive(Default)]
+struct FrameRate {
+    /// pts seen since the last [`FrameRate::fps`], 100 ns units.
+    pts: Vec<u64>,
+}
+
+impl FrameRate {
+    fn push(&mut self, pts: u64) {
+        self.pts.push(pts);
+    }
+
+    /// The rate over the frames pushed since the last call, then starts
+    /// over. `None` with too few frames to tell.
+    fn fps(&mut self) -> Option<f32> {
+        let mut pts = std::mem::take(&mut self.pts);
+        pts.sort_unstable();
+        pts.dedup();
+        let mut gaps: Vec<u64> = pts.windows(2).map(|w| w[1] - w[0]).collect();
+        if gaps.len() < 2 {
+            return None;
+        }
+        let mid = gaps.len() / 2;
+        let typical = *gaps.select_nth_unstable(mid).1;
+        let normal: Vec<u64> = gaps.into_iter().filter(|&g| g * 2 < typical * 3).collect();
+        let mean = normal.iter().sum::<u64>() as f32 / normal.len() as f32;
+        Some(1e7 / mean)
+    }
+}
+
 fn face_state(ctx: &WorkerCtx, face: &Option<FaceWorker>, follow: &Follow, t: f64) -> FaceState {
     if ctx.person.fixed().is_some() {
         return FaceState::Fixed;
-    }
-    if !ctx.settings.face_follow() {
-        return FaceState::Off;
     }
     let Some(fw) = face else {
         return FaceState::Starting;
@@ -849,8 +870,8 @@ fn face_state(ctx: &WorkerCtx, face: &Option<FaceWorker>, follow: &Follow, t: f6
     }
 }
 
-/// Moves the crop for a new frame: follows the face when face following is
-/// on, else the centered crop. Runs for every decoded frame, so the output
+/// Moves the crop for a new frame: follows the face, or shows the fixed
+/// region. Runs for every decoded frame, so the output
 /// moves smoothly at the full frame rate.
 fn update_crop(
     ctx: &WorkerCtx,
@@ -863,7 +884,7 @@ fn update_crop(
     let crop = if let Some(region) = ctx.person.fixed() {
         follow.shown = true;
         fixed_crop(region, aspect, frame_aspect)
-    } else if ctx.settings.face_follow() {
+    } else {
         // Feed any new detection to the tracker.
         let latest = face.and_then(|fw| fw.result.lock().ok().and_then(|r| r.clone()));
         if let Some((faces, at)) = latest
@@ -882,9 +903,6 @@ fn update_crop(
         follow.shown = shown;
         follow.tracker.framing.face_height = ctx.settings.face_height();
         follow.tracker.crop(aspect, frame_aspect, t)
-    } else {
-        follow.shown = true;
-        follow.center.crop(aspect, frame_aspect, t)
     };
     follow.crop = crop;
     crop
@@ -918,8 +936,7 @@ fn fixed_crop(region: Rect, aspect: f32, frame_aspect: f32) -> Rect {
 fn send_detection(ctx: &WorkerCtx, fw: &FaceWorker, follow: &mut Follow, frame: &Nv12<'_>, t: f64) {
     let snapshot = ctx.person.want_snapshot.load(Ordering::Relaxed);
     // A fixed region needs no faces (a snapshot still finds them for the picker).
-    let due = ctx.settings.face_follow()
-        && ctx.person.fixed().is_none()
+    let due = ctx.person.fixed().is_none()
         && follow
             .last_sent
             .is_none_or(|s| s.elapsed() >= DETECT_INTERVAL);
@@ -976,18 +993,8 @@ fn send_detection(ctx: &WorkerCtx, fw: &FaceWorker, follow: &mut Follow, frame: 
     }
 }
 
-/// Builds the preview for a decoded frame: the face-following crop when
-/// face following is on, else the whole frame (the UI cover-fits it).
+/// Builds the preview for a decoded frame: the slot's crop of it.
 fn make_preview(ctx: &WorkerCtx, crop: Rect, frame: &Nv12<'_>, pts: u64) -> PreviewFrame {
-    if !ctx.settings.face_follow() && ctx.person.fixed().is_none() {
-        let (width, height, bgra) = nv12_to_bgra_scaled(frame, PREVIEW_WIDTH);
-        return PreviewFrame {
-            width,
-            height,
-            bgra,
-            pts,
-        };
-    }
     let aspect = ctx.settings.aspect().clamp(0.2, 5.0);
     let (fw_px, fh_px) = (frame.width as f32, frame.height as f32);
     let rect = PixelRect {
@@ -1041,6 +1048,39 @@ mod tests {
         assert_eq!(faces[0].landmarks.unwrap()[0], [0.75, 0.75]);
         let inside: Vec<bool> = faces.iter().map(|f| in_region(region, f.rect)).collect();
         assert_eq!(inside, [true, true, false]);
+    }
+
+    #[test]
+    fn frame_rate_comes_from_timestamps_not_arrival() {
+        let pts = |i: u64| 1_000_000_000 + i * 10_000_000 / 60;
+        let mut r = FrameRate::default();
+        // 50 frames of a 60 fps stream in decode order (I P B B …): a late
+        // burst, so fewer than 60 arrived this second.
+        for i in 0..50u64 {
+            let display = match i % 3 {
+                0 => i,
+                1 => i + 1,
+                _ => i - 1,
+            };
+            r.push(pts(display));
+        }
+        let fps = r.fps().unwrap();
+        assert!((fps - 60.0).abs() < 0.01, "{fps}");
+        assert_eq!(r.fps(), None);
+        // A dropped frame and a restart far back in time change nothing.
+        for i in [200, 201, 203, 204, 205] {
+            r.push(pts(i));
+        }
+        for i in 0..4 {
+            r.push(5 + i * 10_000_000 / 60);
+        }
+        assert!((r.fps().unwrap() - 60.0).abs() < 0.01);
+        // Millisecond stamps: 17, 17, 16 ms …
+        for i in 0..60u64 {
+            r.push(i * 1000 / 60 * 10_000);
+        }
+        let fps = r.fps().unwrap();
+        assert!((fps - 60.0).abs() < 0.2, "{fps}");
     }
 
     #[test]

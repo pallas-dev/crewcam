@@ -4,7 +4,7 @@ use crate::{
     assets::Icon,
     desktop::{self, Tray, TrayAction},
     ingest::{FaceState, Ingest, IngestState, Stats},
-    state::{self, FaceSize, Faces, OnClose, Saved, Sharpen},
+    state::{self, FaceSize, Faces, Saved, Sharpen},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
 };
@@ -118,12 +118,8 @@ pub struct Editor {
     /// It opened because start was pressed (offers not to show it again).
     pub link_on_start: bool,
     pub skip_guide: bool,
-    /// What closing the window does.
-    pub on_close: OnClose,
     /// The 「트레이로 숨길까요, 종료할까요?」 prompt is open.
     pub close_prompt: bool,
-    /// Its 「다시 묻지 않기」 box is ticked.
-    pub close_remember: bool,
     /// Native window handle, for hiding to the tray and back.
     hwnd: Option<isize>,
     tray: Option<Tray>,
@@ -134,7 +130,6 @@ pub struct Editor {
     pub gap_input: Entity<TextInput>,
     /// Receive video for live sources.
     pub receive: bool,
-    pub face_follow: bool,
     pub face_size: FaceSize,
     pub sharpen: Sharpen,
     /// Spout2 output switched on.
@@ -248,16 +243,13 @@ impl Editor {
             link_open: false,
             link_on_start: false,
             skip_guide: saved.skip_guide,
-            on_close: saved.on_close,
             close_prompt: false,
-            close_remember: false,
             hwnd: None,
             tray: None,
             show_requests: None,
             size_input,
             gap_input,
             receive: saved.receive,
-            face_follow: saved.face_follow,
             face_size: saved.face_size,
             sharpen: saved.sharpen,
             spout: saved.spout,
@@ -306,10 +298,8 @@ impl Editor {
             theme: self.theme_mode,
             next_seq: self.next_seq,
             receive: self.receive,
-            face_follow: self.face_follow,
             face_size: self.face_size,
             sharpen: self.sharpen,
-            on_close: self.on_close,
             spout: self.spout,
             regions: self.regions.clone(),
             fixed: self.fixed.clone(),
@@ -337,7 +327,6 @@ impl Editor {
         let aspect = self.layout.aspect();
         self.ingest.settings.set(
             aspect.w as f32 / aspect.h.max(1) as f32,
-            self.face_follow,
             self.face_size.face_height(),
         );
         let wanted: Vec<String> = if self.receive {
@@ -521,8 +510,6 @@ impl Editor {
         };
         self.regions.insert(id.clone(), rect);
         self.ingest.set_region(&id, Some(face_rect(rect)));
-        // A region only matters while following faces.
-        self.face_follow = true;
         self.changed(cx);
     }
 
@@ -597,11 +584,6 @@ impl Editor {
         true
     }
 
-    pub fn set_face_follow(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.face_follow = on;
-        self.changed(cx);
-    }
-
     pub fn set_face_size(&mut self, size: FaceSize, cx: &mut Context<Self>) {
         self.face_size = size;
         self.changed(cx);
@@ -632,11 +614,10 @@ impl Editor {
 
     /// Received, but left out of the output because no face is in view.
     pub fn faceless(&self, id: &str) -> bool {
-        self.face_follow
-            && self.ingest_view(id).is_some_and(|v| {
-                v.state == IngestState::Receiving
-                    && matches!(v.stats.face, FaceState::Starting | FaceState::NotFound)
-            })
+        self.ingest_view(id).is_some_and(|v| {
+            v.state == IngestState::Receiving
+                && matches!(v.stats.face, FaceState::Starting | FaceState::NotFound)
+        })
     }
 
     /// Picks up new previews and stats from the workers.
@@ -715,36 +696,21 @@ impl Editor {
         self.tray.is_some() && self.hwnd.is_some()
     }
 
-    /// The window's close button: true lets the window (and crewcam) close.
+    /// The window's close button: always asks whether to hide to the tray
+    /// or quit. Without a tray icon there is nowhere to hide, so it quits.
+    /// True lets the window (and crewcam) close.
     pub fn should_close(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.on_close {
-            OnClose::Tray | OnClose::Ask if !self.has_tray() => {
-                self.stop_everything();
-                true
-            }
-            OnClose::Quit => {
-                self.stop_everything();
-                true
-            }
-            OnClose::Tray => {
-                self.hide_to_tray(cx);
-                false
-            }
-            OnClose::Ask => {
-                self.close_prompt = true;
-                self.close_remember = false;
-                cx.notify();
-                false
-            }
+        if !self.has_tray() {
+            self.stop_everything();
+            return true;
         }
+        self.close_prompt = true;
+        cx.notify();
+        false
     }
 
     /// Hides the window; receiving and sending go on.
     pub fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
-        if self.close_prompt && self.close_remember {
-            self.on_close = OnClose::Tray;
-            self.persist();
-        }
         self.close_prompt = false;
         if let Some(h) = self.hwnd {
             desktop::hide(h);
@@ -754,9 +720,6 @@ impl Editor {
 
     /// Stops receiving and sending, then exits.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        if self.close_prompt && self.close_remember {
-            self.on_close = OnClose::Quit;
-        }
         self.close_prompt = false;
         self.persist();
         self.stop_everything();
@@ -772,17 +735,6 @@ impl Editor {
 
     pub fn cancel_close(&mut self, cx: &mut Context<Self>) {
         self.close_prompt = false;
-        cx.notify();
-    }
-
-    pub fn toggle_close_remember(&mut self, cx: &mut Context<Self>) {
-        self.close_remember = !self.close_remember;
-        cx.notify();
-    }
-
-    pub fn set_on_close(&mut self, on_close: OnClose, cx: &mut Context<Self>) {
-        self.on_close = on_close;
-        self.persist();
         cx.notify();
     }
 

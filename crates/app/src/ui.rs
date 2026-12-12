@@ -7,8 +7,8 @@
 use crate::{
     assets::{Icon, LOGO, icon},
     editor::{Editor, IngestView, SourceStatus},
-    ingest::{FaceState, IngestState},
-    state::{FaceSize, Faces, OnClose, Sharpen},
+    ingest::IngestState,
+    state::{FaceSize, Faces, Sharpen},
     text_input::TextInput,
     theme::{Theme, ThemeMode, font, size},
 };
@@ -503,16 +503,7 @@ fn kind_label(kind: LayoutKind) -> &'static str {
 fn describe(status: &SourceStatus) -> (String, &'static str) {
     match status {
         SourceStatus::Checking => ("SOOP에서 확인 중…".into(), "확인 중"),
-        SourceStatus::Live {
-            title,
-            resolution,
-            password,
-        } => {
-            let res =
-                resolution.map_or("해상도 미상".to_string(), |(w, h)| format!("{w}×{h}"));
-            let lock = if *password { " · 비밀번호" } else { "" };
-            (format!("{res}{lock} · {title}"), "LIVE")
-        }
+        SourceStatus::Live { .. } => ("방송 중".into(), "LIVE"),
         SourceStatus::LoginRequired => ("방송 중 · 로그인 필요 (연령 제한 등)".into(), "LIVE"),
         SourceStatus::Offline => ("방송 대기 중".into(), "OFF"),
         SourceStatus::Error(e) => (format!("조회 실패: {e}"), "오류"),
@@ -522,32 +513,15 @@ fn describe(status: &SourceStatus) -> (String, &'static str) {
 /// From this much enlargement on, a slot looks noticeably soft.
 const SOFT_ZOOM: f32 = 1.5;
 
-/// Short video-ingest line for a source row, e.g. "수신 60fps · P2P".
-fn describe_ingest(view: &IngestView, region: bool) -> String {
+/// The line under a source's name: the broadcast's frame rate while it is
+/// received, otherwise what is going on with the video.
+fn describe_ingest(view: &IngestView) -> String {
     match &view.state {
-        IngestState::Connecting => "영상 연결 중…".into(),
-        IngestState::Receiving => {
-            let route = match view.stats.p2p {
-                Some(true) => " · P2P",
-                Some(false) => " · CDN",
-                None => "",
-            };
-            let face = match &view.stats.face {
-                FaceState::Fixed => "구역 고정 · ",
-                FaceState::Off | FaceState::Starting => "",
-                FaceState::Found if region => "구역 얼굴 추적 · ",
-                FaceState::NotFound if region => "구역에 얼굴 없음 · ",
-                FaceState::Found => "얼굴 추적 · ",
-                FaceState::NotFound => "얼굴 없음 · ",
-                FaceState::Unavailable(_) => "얼굴 감지 불가 · ",
-            };
-            format!(
-                "{face}{:.0}fps · {:.1}Mbps{route}",
-                view.stats.fps, view.stats.mbps
-            )
-        }
-        IngestState::Retrying(e) => format!("영상 재연결 대기 ({e})"),
-        IngestState::Ended => "영상 없음 · 다시 확인 예정".into(),
+        IngestState::Connecting => "연결 중…".into(),
+        IngestState::Receiving if view.stats.fps >= 0.5 => format!("{:.0}fps", view.stats.fps),
+        IngestState::Receiving => "연결 중…".into(),
+        IngestState::Retrying(_) => "다시 연결하는 중…".into(),
+        IngestState::Ended => "영상 없음".into(),
     }
 }
 
@@ -693,10 +667,7 @@ impl Editor {
             let status = self.status_of(&s.id);
             let (mut meta, label) = describe(status);
             if let Some(view) = self.ingest_view(&s.id) {
-                meta = format!("{} · {meta}", describe_ingest(view, has_region));
-            }
-            if let Some(z) = self.zoom(&s.id).filter(|&z| z >= SOFT_ZOOM) {
-                meta = format!("{z:.1}배 확대 · {meta}");
+                meta = describe_ingest(view);
             }
             let (badge_bg, badge_fg) = match status {
                 SourceStatus::Live { .. } | SourceStatus::LoginRequired => (t.live_bg, t.live_fg),
@@ -1264,17 +1235,16 @@ impl Editor {
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap_2()
                     .child(caption(t, "이름 표시"))
-                    .child(
-                        switch(t, "names", None, "", layout.names).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                let on = !this.layout.names;
-                                this.set_names(on, cx)
-                            },
-                        )),
-                    ),
+                    .child(segmented(t).children([(true, "켜기"), (false, "끄기")].map(
+                        |(on, label)| {
+                            segment(t, ("names", on as usize), None, label, layout.names == on)
+                                .flex_1()
+                                .on_click(cx.listener(move |this, _, _, cx| this.set_names(on, cx)))
+                        },
+                    ))),
             )
             .child(
                 div()
@@ -1302,32 +1272,7 @@ impl Editor {
                     }))),
             )
             .child(divider(t))
-            .child(self.face_section(t, cx))
-            .when(self.has_tray(), |d| {
-                d.child(divider(t)).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(caption(t, "창을 닫으면"))
-                        .child(segmented(t).children(OnClose::ALL.into_iter().map(|c| {
-                            segment(
-                                t,
-                                ("on-close", c as usize),
-                                None,
-                                c.label(),
-                                self.on_close == c,
-                            )
-                            .flex_1()
-                            .tooltip(tip(match c {
-                                OnClose::Ask => "닫을 때마다 숨길지 끌지 물어봐요",
-                                OnClose::Tray => "작업 표시줄 아이콘으로 숨기고 방송은 계속 보내요",
-                                OnClose::Quit => "crewcam을 끄고 보내던 방송도 멈춰요",
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_on_close(c, cx)))
-                        }))),
-                )
-            });
+            .child(self.face_section(t, cx));
 
         card(t)
             .w(px(INSPECTOR_W))
@@ -1383,13 +1328,9 @@ impl Editor {
                             .gap_2()
                             .child(icon(Icon::FaceScan, px(20.0), t.text))
                             .child(heading("얼굴 맞춤")),
-                    )
-                    .child(switch(t, "face", None, "", self.face_follow).on_click(cx.listener(
-                        |this, _, _, cx| this.set_face_follow(!this.face_follow, cx),
-                    ))),
+                    ),
             )
-            .when(self.face_follow, |d| {
-                d.child(
+            .child(
                     div()
                         .flex()
                         .flex_col()
@@ -1425,18 +1366,16 @@ impl Editor {
                                         }))
                                 }),
                         )),
-                )
-            })
+            )
             .child(hint(
                 t,
-                match (self.face_follow, layout.no_face) {
-                    (true, NoFace::Hide) => {
+                match layout.no_face {
+                    NoFace::Hide => {
                         "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 몇 초 동안 안 보이면 그 슬롯은 출력에서 빠지고 자리는 비워 둬요."
                     }
-                    (true, NoFace::Black) => {
+                    NoFace::Black => {
                         "방송 화면에서 얼굴을 찾아 슬롯마다 따라가요. 얼굴이 몇 초 동안 안 보이면 그 슬롯을 검은 화면으로 내보내요."
                     }
-                    (false, _) => "방송 화면 전체를 슬롯 비율에 맞춰 가운데를 잘라 보여줘요.",
                 },
             ))
     }
@@ -1974,15 +1913,6 @@ impl Editor {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            checkbox(t, "close-remember", self.close_remember, "다시 묻지 않기")
-                                .tooltip(tip(
-                                    "나중에 오른쪽 설정 맨 아래 「창을 닫으면」에서 바꿀 수 있어요",
-                                ))
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.toggle_close_remember(cx)),
-                                ),
-                        )
                         .child(div().flex_1())
                         .child(
                             plain_button(t, "close-quit", "완전히 종료")

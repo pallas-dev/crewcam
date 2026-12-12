@@ -7,8 +7,9 @@
 //! - Frames reach the network unevenly, so each one is held until its pts
 //!   plus [`JITTER_DELAY`] and then shown: motion stays even at the cost of
 //!   that much latency.
-//! - A render thread draws all slots at up to 60 fps, only when something
-//!   changed, and hands the canvas to the [`spout::SpoutSender`].
+//! - A render thread sends exactly 60 frames a second: it redraws all slots
+//!   when something changed and otherwise repeats the last canvas, so
+//!   receivers see a steady 60 fps whatever the sources do.
 
 pub mod compositor;
 mod labels;
@@ -26,7 +27,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
 /// Default Spout sender name.
 pub const SENDER_NAME: &str = "crewcam-main";
-/// Highest output frame rate.
+/// Output frame interval: 60 fps.
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// How long a frame is held after its pts says it is due. Measured arrival
 /// jitter is about 100–150 ms at p95, so this shows almost every frame on
@@ -407,11 +408,14 @@ fn render_loop(inner: Arc<Inner>) {
     let mut next = Instant::now();
 
     while !inner.stop.load(Ordering::Relaxed) {
+        // Keep to a fixed 60 Hz grid: a frame that ran late is made up by
+        // sending the next one right away, so the count per second stays 60.
+        // Only a long stall (a few frames) starts the grid over.
         next += FRAME_INTERVAL;
         let now = Instant::now();
         if next > now {
             thread::sleep(next - now);
-        } else {
+        } else if now - next > FRAME_INTERVAL * 4 {
             next = now;
         }
 
@@ -444,7 +448,9 @@ fn render_loop(inner: Arc<Inner>) {
         let size = (layout.width.max(2), layout.height.max(2));
         let sender_ok = match sender.as_mut() {
             Some(s) if s.size() == size => Ok(()),
-            Some(s) => s.resize(inner.gpu.device(), size.0, size.1),
+            Some(s) => s.resize(inner.gpu.device(), size.0, size.1).map(|()| {
+                inner.dirty.store(true, Ordering::Relaxed);
+            }),
             None => SpoutSender::new(inner.gpu.device(), &inner.name, size.0, size.1).map(|s| {
                 sender = Some(s);
                 inner.dirty.store(true, Ordering::Relaxed);
@@ -513,6 +519,10 @@ fn render_loop(inner: Arc<Inner>) {
                     continue;
                 }
             }
+        } else if let Some(s) = sender.as_mut()
+            && s.repeat()
+        {
+            sent += 1;
         }
 
         let elapsed = fps_start.elapsed();
