@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["tools"]
 members = [
     "crates/layout",
     "crates/source-soop",
@@ -38,3 +39,9 @@ opt-level = 3
 # Detector input preparation is a per-pixel loop too.
 [profile.dev.package.crewcam-face]
 opt-level = 3
+
+# What users download: smaller and faster, no debug info in the exe.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,14 @@
+[package]
+name = "crewcam-icon"
+description = "Renders crates/app/assets/logo.svg into the app icon (.ico) and PNGs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Not part of the app workspace: run it only when the logo changes.
+[workspace]
+
+[dependencies]
+resvg = "0.45"
+ico = "0.4"

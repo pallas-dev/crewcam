@@ -1,6 +1,6 @@
 [package]
 name = "crewcam"
-description = "crewcam desktop app (GPUI)"
+description = "SOOP 합방 방송인들의 얼굴만 잘라 OBS에 한 화면으로 보내는 오버레이"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,3 +18,6 @@ image = { version = "0.25", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 unicode-segmentation = "1.14.0"
+
+[build-dependencies]
+winresource = "0.1"

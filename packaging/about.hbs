@@ -1,0 +1,26 @@
+# Third-party notices
+
+crewcam includes the following open-source software. Each license text is
+given once, followed by the packages it covers.
+
+Face models bundled in crewcam.exe:
+
+- YuNet face detector, Copyright (c) 2020 Shiqi Yu, MIT License
+- SFace face recognizer, OpenCV Zoo, Apache License 2.0
+- deepghs anime_face_detection `face_detect_v1.4_n`, MIT License
+
+Their license texts are listed below under `crewcam-face`.
+
+{{#each licenses}}
+## {{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+```
+{{{text}}}
+```
+
+{{/each}}

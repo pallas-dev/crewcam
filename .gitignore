@@ -3,3 +3,5 @@
 *.pdb
 .vscode/
 .idea/
+/tools/icon/target
+/dist
