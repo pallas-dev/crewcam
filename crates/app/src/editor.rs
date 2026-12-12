@@ -32,6 +32,14 @@ use std::{
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
 /// How often previews are picked up from the ingest workers.
 const PREVIEW_POLL: Duration = Duration::from_millis(33);
+/// Where SOOP Live is installed from.
+pub const SOOP_SITE: &str = "https://www.sooplive.co.kr";
+
+/// SOOP Live's Grid launcher is running or can be found to start.
+fn soop_installed() -> bool {
+    use crewcam_source_soop::launcher;
+    launcher::launcher_listening() || launcher::find_launcher().is_some()
+}
 
 /// What the UI shows about one source's video ingest.
 #[derive(Debug, Clone, PartialEq)]
@@ -120,6 +128,11 @@ pub struct Editor {
     pub skip_guide: bool,
     /// The 「트레이로 숨길까요, 종료할까요?」 prompt is open.
     pub close_prompt: bool,
+    /// SOOP Live (the Grid launcher crewcam receives through) was not
+    /// found: the install guide is open.
+    pub soop_missing: bool,
+    /// 「다시 확인」 looked and still did not find it.
+    pub soop_still_missing: bool,
     /// Native window handle, for hiding to the tray and back.
     hwnd: Option<isize>,
     tray: Option<Tray>,
@@ -244,6 +257,8 @@ impl Editor {
             link_on_start: false,
             skip_guide: saved.skip_guide,
             close_prompt: false,
+            soop_missing: false,
+            soop_still_missing: false,
             hwnd: None,
             tray: None,
             show_requests: None,
@@ -277,6 +292,7 @@ impl Editor {
         editor.show_numbers(true, cx);
         editor.start_refresh_loop(cx);
         editor.start_preview_loop(cx);
+        editor.check_soop(false, cx);
         editor
     }
 
@@ -870,6 +886,34 @@ impl Editor {
         self.receive = false;
         self.spout = false;
         self.changed(cx);
+    }
+
+    /// Looks for SOOP Live off the UI thread and opens the install guide if
+    /// it is neither running nor installed. `again` is the guide's
+    /// 「다시 확인」: found closes the guide, not found says so.
+    pub fn check_soop(&mut self, again: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let missing = cx
+                .background_executor()
+                .spawn(async { !soop_installed() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.soop_missing = missing;
+                this.soop_still_missing = again && missing;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn close_soop_guide(&mut self, cx: &mut Context<Self>) {
+        self.soop_missing = false;
+        cx.notify();
+    }
+
+    pub fn open_soop_site(&mut self, cx: &mut Context<Self>) {
+        cx.open_url(SOOP_SITE);
     }
 
     /// Opens the 「연동하기」 dialog from its button.

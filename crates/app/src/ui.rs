@@ -585,6 +585,7 @@ impl Render for Editor {
                 d.child(self.rename_overlay(&t, cx))
             })
             .when(self.link_open, |d| d.child(self.link_overlay(&t, cx)))
+            .when(self.soop_missing, |d| d.child(self.soop_overlay(&t, cx)))
             .when(self.close_prompt, |d| d.child(self.close_overlay(&t, cx)))
     }
 }
@@ -1889,6 +1890,67 @@ impl Editor {
 
     /// How to receive crewcam in a broadcast program over Spout2. Opens
     /// from 「연동하기」 and, unless turned off, when starting.
+    /// Shown at start when SOOP Live is not installed: crewcam receives
+    /// broadcasts through it, so nothing plays without it.
+    fn soop_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let line = |s: &'static str| {
+            div()
+                .text_size(size::caption())
+                .text_color(rgb(t.text_sub))
+                .line_height(px(20.0))
+                .child(s)
+        };
+        Self::dialog(
+            t,
+            440.0,
+            div()
+                .child(Self::dialog_title(
+                    t,
+                    Icon::Alert,
+                    "SOOP Live 설치가 필요해요",
+                    icon_button(t, "soop-close", Icon::Close, "닫기")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_soop_guide(cx))),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(line(
+                            "crewcam은 SOOP Live(PC 뷰어)를 거쳐 원본 화질로 방송을 받아요. \
+                             이 PC에서 SOOP Live를 찾지 못했어요.",
+                        ))
+                        .child(line(
+                            "SOOP 홈페이지에서 SOOP Live를 설치한 뒤 「다시 확인」을 눌러요. \
+                             설치돼 있으면 crewcam이 알아서 켜요.",
+                        )),
+                )
+                .when(self.soop_still_missing, |d| {
+                    d.child(
+                        div()
+                            .text_size(size::caption())
+                            .text_color(rgb(t.error))
+                            .child("아직 찾지 못했어요. 설치가 끝났는지 확인해 주세요."),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1())
+                        .child(
+                            plain_button(t, "soop-recheck", "다시 확인")
+                                .on_click(cx.listener(|this, _, _, cx| this.check_soop(true, cx))),
+                        )
+                        .child(
+                            primary_button(t, "soop-site", Icon::Broadcast, "SOOP 홈페이지 열기")
+                                .on_click(cx.listener(|this, _, _, cx| this.open_soop_site(cx))),
+                        ),
+                ),
+        )
+    }
+
     /// Asked when the window is closed: hide to the tray or quit.
     fn close_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         Self::dialog(
