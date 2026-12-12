@@ -29,6 +29,8 @@ pub struct Saved {
     pub face_size: FaceSize,
     /// Sharpening of the output video.
     pub sharpen: Sharpen,
+    /// What closing the window does.
+    pub on_close: OnClose,
     /// Publish the composited canvas as a Spout2 sender for OBS.
     pub spout: bool,
     /// Priority region per source: x, y, w, h normalized to its video frame.
@@ -53,6 +55,7 @@ impl Default for Saved {
             face_follow: true,
             face_size: FaceSize::Medium,
             sharpen: Sharpen::default(),
+            on_close: OnClose::default(),
             spout: true,
             regions: HashMap::new(),
             fixed: HashSet::new(),
@@ -158,6 +161,47 @@ impl Sharpen {
     }
 }
 
+/// What closing the window does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnClose {
+    /// Ask each time: to the tray or quit.
+    #[default]
+    Ask,
+    /// Hide the window; crewcam keeps sending from the tray.
+    Tray,
+    Quit,
+}
+
+impl OnClose {
+    pub const ALL: [OnClose; 3] = [OnClose::Ask, OnClose::Tray, OnClose::Quit];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OnClose::Ask => "묻기",
+            OnClose::Tray => "트레이로",
+            OnClose::Quit => "종료",
+        }
+    }
+}
+
+/// Names the running copy that owns the settings file, so a second start
+/// on the same file shows that one instead (test copies on other files
+/// run side by side).
+pub fn instance_key() -> String {
+    let path = path().map(|p| p.to_string_lossy().to_lowercase());
+    fnv1a(path.as_deref().unwrap_or("default").as_bytes())
+}
+
+fn fnv1a(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 /// `CREWCAM_STATE` overrides the location (handy for testing with throwaway state).
 fn path() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("CREWCAM_STATE") {
@@ -222,6 +266,13 @@ pub fn save(saved: &Saved) -> io::Result<()> {
 mod tests {
     use super::*;
     use crewcam_layout::{Aspect, LayoutKind, SlotShape};
+
+    #[test]
+    fn instance_keys_are_stable_and_tell_files_apart() {
+        assert_eq!(fnv1a(b"a"), fnv1a(b"a"));
+        assert_ne!(fnv1a(b"c:\\x\\state.json"), fnv1a(b"c:\\y\\state.json"));
+        assert_eq!(fnv1a(b"").len(), 16);
+    }
 
     #[test]
     fn keeps_the_active_landscape_preset_from_older_state() {

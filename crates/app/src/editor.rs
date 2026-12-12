@@ -2,8 +2,9 @@
 
 use crate::{
     assets::Icon,
+    desktop::{self, Tray, TrayAction},
     ingest::{FaceState, Ingest, IngestState, Stats},
-    state::{self, FaceSize, Faces, Saved, Sharpen},
+    state::{self, FaceSize, Faces, OnClose, Saved, Sharpen},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
 };
@@ -117,6 +118,17 @@ pub struct Editor {
     /// It opened because start was pressed (offers not to show it again).
     pub link_on_start: bool,
     pub skip_guide: bool,
+    /// What closing the window does.
+    pub on_close: OnClose,
+    /// The 「트레이로 숨길까요, 종료할까요?」 prompt is open.
+    pub close_prompt: bool,
+    /// Its 「다시 묻지 않기」 box is ticked.
+    pub close_remember: bool,
+    /// Native window handle, for hiding to the tray and back.
+    hwnd: Option<isize>,
+    tray: Option<Tray>,
+    /// A second start of crewcam asked for this window.
+    show_requests: Option<desktop::ShowRequests>,
     /// Slot size and gap fields.
     pub size_input: Entity<TextInput>,
     pub gap_input: Entity<TextInput>,
@@ -236,6 +248,12 @@ impl Editor {
             link_open: false,
             link_on_start: false,
             skip_guide: saved.skip_guide,
+            on_close: saved.on_close,
+            close_prompt: false,
+            close_remember: false,
+            hwnd: None,
+            tray: None,
+            show_requests: None,
             size_input,
             gap_input,
             receive: saved.receive,
@@ -291,6 +309,7 @@ impl Editor {
             face_follow: self.face_follow,
             face_size: self.face_size,
             sharpen: self.sharpen,
+            on_close: self.on_close,
             spout: self.spout,
             regions: self.regions.clone(),
             fixed: self.fixed.clone(),
@@ -666,6 +685,7 @@ impl Editor {
                     if this.poll_ingest(cx) {
                         cx.notify();
                     }
+                    this.poll_desktop(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -673,6 +693,115 @@ impl Editor {
             }
         })
         .detach();
+    }
+
+    // ---- window, tray and quitting ------------------------------------------
+
+    /// Hooks up the native window, the tray icon and requests from a
+    /// second start of crewcam.
+    pub fn attach_desktop(
+        &mut self,
+        hwnd: Option<isize>,
+        tray: Option<Tray>,
+        show_requests: desktop::ShowRequests,
+    ) {
+        self.hwnd = hwnd;
+        self.tray = tray;
+        self.show_requests = Some(show_requests);
+    }
+
+    /// Whether the window can go to the tray (and come back from it).
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some() && self.hwnd.is_some()
+    }
+
+    /// The window's close button: true lets the window (and crewcam) close.
+    pub fn should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.on_close {
+            OnClose::Tray | OnClose::Ask if !self.has_tray() => {
+                self.stop_everything();
+                true
+            }
+            OnClose::Quit => {
+                self.stop_everything();
+                true
+            }
+            OnClose::Tray => {
+                self.hide_to_tray(cx);
+                false
+            }
+            OnClose::Ask => {
+                self.close_prompt = true;
+                self.close_remember = false;
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// Hides the window; receiving and sending go on.
+    pub fn hide_to_tray(&mut self, cx: &mut Context<Self>) {
+        if self.close_prompt && self.close_remember {
+            self.on_close = OnClose::Tray;
+            self.persist();
+        }
+        self.close_prompt = false;
+        if let Some(h) = self.hwnd {
+            desktop::hide(h);
+        }
+        cx.notify();
+    }
+
+    /// Stops receiving and sending, then exits.
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        if self.close_prompt && self.close_remember {
+            self.on_close = OnClose::Quit;
+        }
+        self.close_prompt = false;
+        self.persist();
+        self.stop_everything();
+        cx.quit();
+    }
+
+    /// Ends the workers and unregisters the Spout sender right away, so
+    /// receivers drop it even if the process is slow to exit.
+    fn stop_everything(&mut self) {
+        self.ingest.sync(&[]);
+        self.ingest.shutdown();
+    }
+
+    pub fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        self.close_prompt = false;
+        cx.notify();
+    }
+
+    pub fn toggle_close_remember(&mut self, cx: &mut Context<Self>) {
+        self.close_remember = !self.close_remember;
+        cx.notify();
+    }
+
+    pub fn set_on_close(&mut self, on_close: OnClose, cx: &mut Context<Self>) {
+        self.on_close = on_close;
+        self.persist();
+        cx.notify();
+    }
+
+    pub fn show_window(&mut self) {
+        if let Some(h) = self.hwnd {
+            desktop::show(h);
+        }
+    }
+
+    /// Acts on the tray icon and on a second start asking for the window.
+    fn poll_desktop(&mut self, cx: &mut Context<Self>) {
+        if self.show_requests.as_ref().is_some_and(|s| s.take()) {
+            self.show_window();
+        }
+        match self.tray.as_ref().and_then(Tray::poll) {
+            Some(TrayAction::Open) => self.show_window(),
+            Some(TrayAction::Quit) => self.quit(cx),
+            None => {}
+        }
     }
 
     // ---- adding / removing sources ----------------------------------------

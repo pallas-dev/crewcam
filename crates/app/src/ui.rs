@@ -8,7 +8,7 @@ use crate::{
     assets::{Icon, LOGO, icon},
     editor::{Editor, IngestView, SourceStatus},
     ingest::{FaceState, IngestState},
-    state::{FaceSize, Faces, Sharpen},
+    state::{FaceSize, Faces, OnClose, Sharpen},
     text_input::TextInput,
     theme::{Theme, ThemeMode, font, size},
 };
@@ -245,6 +245,33 @@ fn weak_button(
 }
 
 /// Outlined neutral button, for the lesser choice next to a weak button.
+/// A tick box with its label; the caller adds the click.
+fn checkbox(t: &Theme, id: &'static str, checked: bool, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(18.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .map(|d| {
+                    if checked {
+                        d.bg(rgb(t.accent))
+                            .child(icon(Icon::Check, px(14.0), t.on_accent))
+                    } else {
+                        d.border_1().border_color(rgb(t.text_faint))
+                    }
+                }),
+        )
+        .child(caption(t, label))
+}
+
 fn plain_button(
     t: &Theme,
     id: impl Into<ElementId>,
@@ -581,6 +608,7 @@ impl Render for Editor {
                 d.child(self.rename_overlay(&t, cx))
             })
             .when(self.link_open, |d| d.child(self.link_overlay(&t, cx)))
+            .when(self.close_prompt, |d| d.child(self.close_overlay(&t, cx)))
     }
 }
 
@@ -1172,108 +1200,134 @@ impl Editor {
             }),
         );
 
-        let body =
-            div()
-                .id("inspector")
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .p(px(CARD_PAD))
-                .overflow_y_scroll()
-                .child(heading("레이아웃"))
-                .child(section("배치").child(board))
-                .child(
-                    section("모양").child(
-                        segmented(t).children(
-                            [(SlotShape::Rect, "사각형"), (SlotShape::Circle, "원형")]
-                                .into_iter()
-                                .map(|(shape, label)| {
-                                    segment(t, label, None, label, layout.shape == shape)
-                                        .flex_1()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+        let body = div()
+            .id("inspector")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .p(px(CARD_PAD))
+            .overflow_y_scroll()
+            .child(heading("레이아웃"))
+            .child(section("배치").child(board))
+            .child(
+                section("모양").child(
+                    segmented(t).children(
+                        [(SlotShape::Rect, "사각형"), (SlotShape::Circle, "원형")]
+                            .into_iter()
+                            .map(|(shape, label)| {
+                                segment(t, label, None, label, layout.shape == shape)
+                                    .flex_1()
+                                    .on_click(
+                                        cx.listener(move |this, _, _, cx| {
                                             this.set_shape(shape, cx)
-                                        }))
-                                }),
-                        ),
+                                        }),
+                                    )
+                            }),
                     ),
-                )
-                .child(section("슬롯 비율").child(segmented(t).children(
-                    aspects.into_iter().enumerate().map(|(i, aspect)| {
-                        // A circle is always 1:1; the other ratios wait for rectangles.
-                        let locked = circle && aspect != Aspect::SQUARE;
-                        let on = if circle {
-                            aspect == Aspect::SQUARE
+                ),
+            )
+            .child(section("슬롯 비율").child(segmented(t).children(
+                aspects.into_iter().enumerate().map(|(i, aspect)| {
+                    // A circle is always 1:1; the other ratios wait for rectangles.
+                    let locked = circle && aspect != Aspect::SQUARE;
+                    let on = if circle {
+                        aspect == Aspect::SQUARE
+                    } else {
+                        layout.aspect == aspect
+                    };
+                    segment(
+                        t,
+                        ("aspect", i),
+                        None,
+                        format!("{}:{}", aspect.w, aspect.h),
+                        on,
+                    )
+                    .flex_1()
+                    .px_0()
+                    .map(|d| {
+                        if locked {
+                            d.opacity(0.35)
+                                .cursor_default()
+                                .tooltip(tip("원형은 1:1만 쓸 수 있어요"))
+                        } else if circle {
+                            d
                         } else {
-                            layout.aspect == aspect
-                        };
+                            d.on_click(
+                                cx.listener(move |this, _, _, cx| this.set_aspect(aspect, cx)),
+                            )
+                        }
+                    })
+                }),
+            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(caption(t, "이름 표시"))
+                    .child(
+                        switch(t, "names", None, "", layout.names).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                let on = !this.layout.names;
+                                this.set_names(on, cx)
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(caption(t, "선명도"))
+                    .child(segmented(t).children(Sharpen::ALL.into_iter().map(|s| {
                         segment(
                             t,
-                            ("aspect", i),
+                            ("sharpen", s as usize),
                             None,
-                            format!("{}:{}", aspect.w, aspect.h),
-                            on,
+                            s.label(),
+                            self.sharpen == s,
                         )
                         .flex_1()
-                        .px_0()
-                        .map(|d| {
-                            if locked {
-                                d.opacity(0.35)
-                                    .cursor_default()
-                                    .tooltip(tip("원형은 1:1만 쓸 수 있어요"))
-                            } else if circle {
-                                d
-                            } else {
-                                d.on_click(
-                                    cx.listener(move |this, _, _, cx| this.set_aspect(aspect, cx)),
-                                )
+                        .tooltip(tip(match s {
+                            Sharpen::Off => "방송 화면 그대로 보내요",
+                            Sharpen::Low => "작은 웹캠을 키울 때 흐려지는 걸 살짝 보정해요",
+                            Sharpen::High => {
+                                "더 또렷하게. 화질이 낮은 방송은 노이즈가 도드라질 수 있어요"
                             }
-                        })
-                    }),
-                )))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(caption(t, "이름 표시"))
-                        .child(
-                            switch(t, "names", None, "", layout.names).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    let on = !this.layout.names;
-                                    this.set_names(on, cx)
-                                },
-                            )),
-                        ),
-                )
-                .child(
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_sharpen(s, cx)))
+                    }))),
+            )
+            .child(divider(t))
+            .child(self.face_section(t, cx))
+            .when(self.has_tray(), |d| {
+                d.child(divider(t)).child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(caption(t, "선명도"))
-                        .child(segmented(t).children(Sharpen::ALL.into_iter().map(|s| {
+                        .child(caption(t, "창을 닫으면"))
+                        .child(segmented(t).children(OnClose::ALL.into_iter().map(|c| {
                             segment(
                                 t,
-                                ("sharpen", s as usize),
+                                ("on-close", c as usize),
                                 None,
-                                s.label(),
-                                self.sharpen == s,
+                                c.label(),
+                                self.on_close == c,
                             )
                             .flex_1()
-                            .tooltip(tip(match s {
-                                Sharpen::Off => "방송 화면 그대로 보내요",
-                                Sharpen::Low => "작은 웹캠을 키울 때 흐려지는 걸 살짝 보정해요",
-                                Sharpen::High => {
-                                    "더 또렷하게. 화질이 낮은 방송은 노이즈가 도드라질 수 있어요"
-                                }
+                            .tooltip(tip(match c {
+                                OnClose::Ask => "닫을 때마다 숨길지 끌지 물어봐요",
+                                OnClose::Tray => "작업 표시줄 아이콘으로 숨기고 방송은 계속 보내요",
+                                OnClose::Quit => "crewcam을 끄고 보내던 방송도 멈춰요",
                             }))
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_sharpen(s, cx)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_on_close(c, cx)))
                         }))),
                 )
-                .child(divider(t))
-                .child(self.face_section(t, cx));
+            });
 
         card(t)
             .w(px(INSPECTOR_W))
@@ -1892,6 +1946,56 @@ impl Editor {
 
     /// How to receive crewcam in a broadcast program over Spout2. Opens
     /// from 「연동하기」 and, unless turned off, when starting.
+    /// Asked when the window is closed: hide to the tray or quit.
+    fn close_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        Self::dialog(
+            t,
+            420.0,
+            div()
+                .child(Self::dialog_title(
+                    t,
+                    Icon::Monitor,
+                    "crewcam을 닫을까요?",
+                    icon_button(t, "close-cancel", Icon::Close, "취소")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_close(cx))),
+                ))
+                .child(
+                    div()
+                        .text_size(size::caption())
+                        .text_color(rgb(t.text_sub))
+                        .line_height(px(20.0))
+                        .child(
+                            "트레이로 숨기면 창만 사라지고 방송은 계속 보내요. \
+                             작업 표시줄 오른쪽 아래 crewcam 아이콘을 누르면 다시 열려요.",
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            checkbox(t, "close-remember", self.close_remember, "다시 묻지 않기")
+                                .tooltip(tip(
+                                    "나중에 오른쪽 설정 맨 아래 「창을 닫으면」에서 바꿀 수 있어요",
+                                ))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_close_remember(cx)),
+                                ),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            plain_button(t, "close-quit", "완전히 종료")
+                                .on_click(cx.listener(|this, _, _, cx| this.quit(cx))),
+                        )
+                        .child(
+                            primary_button(t, "close-tray", Icon::EyeOff, "트레이로 숨기기")
+                                .on_click(cx.listener(|this, _, _, cx| this.hide_to_tray(cx))),
+                        ),
+                ),
+        )
+    }
+
     fn link_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let accent = t.accent;
         let step = |i: usize, title: &'static str, body: String| {
@@ -1999,35 +2103,13 @@ impl Editor {
                         .gap_2()
                         .when(self.link_on_start, |d| {
                             d.child(
-                                div()
-                                    .id("skip-guide")
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.toggle_skip_guide(cx)),
-                                    )
-                                    .child(
-                                        div()
-                                            .size(px(18.0))
-                                            .rounded(px(5.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .map(|d| {
-                                                if self.skip_guide {
-                                                    d.bg(rgb(accent)).child(icon(
-                                                        Icon::Check,
-                                                        px(14.0),
-                                                        t.on_accent,
-                                                    ))
-                                                } else {
-                                                    d.border_1().border_color(rgb(t.text_faint))
-                                                }
-                                            }),
-                                    )
-                                    .child(caption(t, "시작할 때 다시 보지 않기")),
+                                checkbox(
+                                    t,
+                                    "skip-guide",
+                                    self.skip_guide,
+                                    "시작할 때 다시 보지 않기",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_skip_guide(cx))),
                             )
                         })
                         .child(div().flex_1())
