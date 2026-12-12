@@ -22,7 +22,7 @@ use crewcam_source_soop::{
     media::{self, FrameKind},
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::sync::{
     Arc, Mutex,
@@ -62,6 +62,8 @@ pub enum FaceState {
     Starting,
     /// Following someone.
     Found,
+    /// Showing a fixed region; no face is looked for.
+    Fixed,
     /// Nobody in view; showing the whole frame.
     NotFound,
     Unavailable(String),
@@ -187,6 +189,8 @@ pub struct Ingest {
     targets: HashMap<String, Embedding>,
     /// Priority region per source, likewise.
     regions: HashMap<String, Rect>,
+    /// Sources whose region is shown as is, without looking for faces.
+    fixed: HashSet<String>,
 }
 
 impl Drop for Ingest {
@@ -219,6 +223,20 @@ impl Ingest {
             output,
             targets: HashMap::new(),
             regions: HashMap::new(),
+            fixed: HashSet::new(),
+        }
+    }
+
+    /// Shows the region of `id` as is instead of following faces in it, for
+    /// broadcasters the detector cannot see (VTuber avatars).
+    pub fn set_fixed(&mut self, id: &str, on: bool) {
+        if on {
+            self.fixed.insert(id.to_string());
+        } else {
+            self.fixed.remove(id);
+        }
+        if let Some(w) = self.workers.get(id) {
+            w.person.fixed.store(on, Ordering::Relaxed);
         }
     }
 
@@ -291,6 +309,7 @@ impl Ingest {
             let person = PersonCtl {
                 target: Mutex::new(self.targets.get(id).cloned()),
                 region: Mutex::new(self.regions.get(id).copied()),
+                fixed: AtomicBool::new(self.fixed.contains(id)),
                 want_snapshot: AtomicBool::new(false),
             };
             let worker = Worker {
@@ -408,6 +427,8 @@ pub struct PersonCtl {
     target: Mutex<Option<Embedding>>,
     /// Priority region: only faces centred in it are followed.
     region: Mutex<Option<Rect>>,
+    /// Show the region itself, without looking for faces.
+    fixed: AtomicBool,
     /// The editor wants a snapshot to pick from.
     want_snapshot: AtomicBool,
 }
@@ -419,6 +440,11 @@ impl PersonCtl {
 
     fn region(&self) -> Option<Rect> {
         self.region.lock().ok().and_then(|r| *r)
+    }
+
+    /// The region to show as is, if this source has one.
+    fn fixed(&self) -> Option<Rect> {
+        self.region().filter(|_| self.fixed.load(Ordering::Relaxed))
     }
 
     fn has_target(&self) -> bool {
@@ -1029,6 +1055,9 @@ fn session(
 }
 
 fn face_state(ctx: &WorkerCtx, face: &Option<FaceWorker>, follow: &Follow, t: f64) -> FaceState {
+    if ctx.person.fixed().is_some() {
+        return FaceState::Fixed;
+    }
     if !ctx.settings.face_follow() {
         return FaceState::Off;
     }
@@ -1054,7 +1083,10 @@ fn update_crop(
     t: f64,
 ) -> Rect {
     let aspect = ctx.settings.aspect().clamp(0.2, 5.0);
-    let crop = if ctx.settings.face_follow() {
+    let crop = if let Some(region) = ctx.person.fixed() {
+        follow.shown = true;
+        fixed_crop(region, aspect, frame_aspect)
+    } else if ctx.settings.face_follow() {
         // Feed any new detection to the tracker.
         let latest = face.and_then(|fw| fw.result.lock().ok().and_then(|r| r.clone()));
         if let Some((faces, at)) = latest
@@ -1081,10 +1113,36 @@ fn update_crop(
     crop
 }
 
+/// The crop of the slot's shape (`aspect`, w / h in pixels) that holds all of
+/// `region`, centred on it and kept inside the frame (`frame_aspect`).
+fn fixed_crop(region: Rect, aspect: f32, frame_aspect: f32) -> Rect {
+    // Normalized width per normalized height for this pixel shape.
+    let k = aspect / frame_aspect.max(0.01);
+    let mut h = region.h.max(region.w / k);
+    let mut w = h * k;
+    if w > 1.0 {
+        w = 1.0;
+        h = w / k;
+    }
+    if h > 1.0 {
+        h = 1.0;
+        w = h * k;
+    }
+    let (cx, cy) = region.center();
+    Rect {
+        x: (cx - w / 2.0).clamp(0.0, 1.0 - w),
+        y: (cy - h / 2.0).clamp(0.0, 1.0 - h),
+        w,
+        h,
+    }
+}
+
 /// Hands a small copy of the frame to the detector a few times a second.
 fn send_detection(ctx: &WorkerCtx, fw: &FaceWorker, follow: &mut Follow, frame: &Nv12<'_>, t: f64) {
     let snapshot = ctx.person.want_snapshot.load(Ordering::Relaxed);
+    // A fixed region needs no faces (a snapshot still finds them for the picker).
     let due = ctx.settings.face_follow()
+        && ctx.person.fixed().is_none()
         && follow
             .last_sent
             .is_none_or(|s| s.elapsed() >= DETECT_INTERVAL);
@@ -1153,7 +1211,7 @@ fn send_detection(ctx: &WorkerCtx, fw: &FaceWorker, follow: &mut Follow, frame: 
 /// Builds the preview for a decoded frame: the face-following crop when
 /// face following is on, else the whole frame (the UI cover-fits it).
 fn make_preview(ctx: &WorkerCtx, crop: Rect, frame: &Nv12<'_>, pts: u64) -> PreviewFrame {
-    if !ctx.settings.face_follow() {
+    if !ctx.settings.face_follow() && ctx.person.fixed().is_none() {
         let (width, height, bgra) = nv12_to_bgra_scaled(frame, PREVIEW_WIDTH);
         return PreviewFrame {
             width,
@@ -1250,6 +1308,31 @@ mod tests {
         assert_eq!(faces[0].landmarks.unwrap()[0], [0.75, 0.75]);
         let inside: Vec<bool> = faces.iter().map(|f| in_region(region, f.rect)).collect();
         assert_eq!(inside, [true, true, false]);
+    }
+
+    #[test]
+    fn a_fixed_region_is_shown_whole_in_the_slot_shape() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        // A tall box in the lower right of a 16:9 frame, shown in a square slot.
+        let region = Rect {
+            x: 0.75,
+            y: 0.5,
+            w: 0.1,
+            h: 0.4,
+        };
+        let c = fixed_crop(region, 1.0, 16.0 / 9.0);
+        assert!(near(c.h, 0.4) && near(c.w, 0.4 * 9.0 / 16.0), "{c:?}");
+        assert!(near(c.x + c.w / 2.0, 0.8), "centred on the box");
+        // A wide box decides by its width, and the crop stays in the frame.
+        let wide = Rect {
+            x: 0.8,
+            y: 0.9,
+            w: 0.2,
+            h: 0.05,
+        };
+        let c = fixed_crop(wide, 1.0, 16.0 / 9.0);
+        assert!(near(c.w, 0.2) && near(c.h, 0.2 * 16.0 / 9.0), "{c:?}");
+        assert!(c.x + c.w <= 1.0 + 1e-6 && c.y + c.h <= 1.0 + 1e-6);
     }
 
     #[test]

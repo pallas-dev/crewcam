@@ -504,6 +504,7 @@ fn describe_ingest(view: &IngestView, region: bool) -> String {
                 None => "",
             };
             let face = match (&view.stats.person, &view.stats.face) {
+                (_, FaceState::Fixed) => "구역 고정 · ".into(),
                 (_, FaceState::Off | FaceState::Starting) => String::new(),
                 (PersonState::Matched(s), _) => format!("우선 얼굴 {:.0}% · ", s * 100.0),
                 (PersonState::Searching, _) => "우선 얼굴 안 보임 · ".into(),
@@ -1421,6 +1422,7 @@ impl Editor {
             None => self.region(&picker.id),
         };
         let has_region = self.region(&picker.id).is_some();
+        let fixed = has_region && self.is_fixed(&picker.id);
         // Frame size that fits the window with the dialog's chrome around it.
         let max_w = (vw - 160.0).clamp(320.0, 960.0);
         let max_h = (vh - 320.0).max(180.0);
@@ -1540,7 +1542,11 @@ impl Editor {
                                 .text_color(rgb(t.on_accent))
                                 .text_size(size::tiny())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("우선 구역"),
+                                .child(if fixed {
+                                    "고정 구역"
+                                } else {
+                                    "우선 구역"
+                                }),
                         ),
                 )
             })
@@ -1598,6 +1604,38 @@ impl Editor {
         );
 
         let id = picker.id.clone();
+        // For broadcasters the detector cannot see, e.g. VTuber avatars.
+        let fixed_row = {
+            let id = id.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .p_3()
+                .rounded(px(12.0))
+                .bg(rgb(t.fill))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(size::caption())
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("얼굴을 찾지 않고 구역 그대로 보여주기"),
+                        )
+                        .child(hint(
+                            t,
+                            "버추얼(아바타)처럼 얼굴 인식이 안 되는 방송용이에요. 이 구역을 슬롯 모양에 맞춰 늘 그대로 내보내요.",
+                        )),
+                )
+                .child(switch(t, "region-fixed", None, "", fixed).on_click(cx.listener(
+                    move |this, _, _, cx| this.toggle_fixed(&id, cx),
+                )))
+        };
         let actions = div()
             .flex()
             .items_center()
@@ -1605,7 +1643,7 @@ impl Editor {
             .child(div().flex_1().min_w_0().child(hint(
                 t,
                 if region_mode {
-                    "따라갈 사람이 있는 곳을 끌어서 상자로 정하세요. 그 안의 얼굴만 더 자세히 찾아 따라가고, 밖의 얼굴은 쓰지 않아요."
+                    "따라갈 사람이 있는 곳을 끌어서 상자로 정하세요. 그 안의 얼굴만 더 자세히 찾아 따라가고, 밖의 얼굴은 쓰지 않아요. 버추얼이면 아바타를 감싸게 그려요."
                 } else {
                     "먼저 보여줄 사람의 얼굴을 누르세요. 그 사람이 보이면 그 얼굴을, 안 보이면 다른 얼굴을 따라가요."
                 },
@@ -1652,6 +1690,7 @@ impl Editor {
                 )
                 .child(tabs)
                 .child(frame)
+                .when(region_mode && has_region, |d| d.child(fixed_row))
                 .when_some(message, |d, (text, error)| {
                     d.child(
                         div()

@@ -19,7 +19,13 @@ use gpui::{
     Bounds, Context, Entity, Focusable, Pixels, Point, RenderImage, SharedString, Subscription,
     Window, prelude::*,
 };
-use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 /// How often live status is refreshed.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
@@ -143,6 +149,8 @@ pub struct Editor {
     targets: HashMap<String, Vec<f32>>,
     /// Priority region per source.
     regions: HashMap<String, [f32; 4]>,
+    /// Sources whose region is shown as is.
+    fixed: HashSet<String>,
     pub picker: Option<Picker>,
     /// Tab for the next picker opened.
     picker_mode: Option<PickMode>,
@@ -255,6 +263,7 @@ impl Editor {
             output_state: None,
             targets: saved.targets,
             regions: saved.regions,
+            fixed: saved.fixed,
             picker: None,
             picker_mode: None,
             previews: HashMap::new(),
@@ -271,6 +280,9 @@ impl Editor {
         }
         for (id, r) in &editor.regions {
             editor.ingest.set_region(id, Some(face_rect(*r)));
+        }
+        for id in &editor.fixed {
+            editor.ingest.set_fixed(id, true);
         }
         editor.show_numbers(true, cx);
         editor.start_refresh_loop(cx);
@@ -301,6 +313,7 @@ impl Editor {
             spout: self.spout,
             targets: self.targets.clone(),
             regions: self.regions.clone(),
+            fixed: self.fixed.clone(),
             skip_guide: self.skip_guide,
         };
         if let Err(e) = state::save(&saved) {
@@ -522,6 +535,23 @@ impl Editor {
     pub fn clear_region(&mut self, id: &str, cx: &mut Context<Self>) {
         self.regions.remove(id);
         self.ingest.set_region(id, None);
+        self.fixed.remove(id);
+        self.ingest.set_fixed(id, false);
+        self.changed(cx);
+    }
+
+    /// Whether the region of `id` is shown as is (no face finding).
+    pub fn is_fixed(&self, id: &str) -> bool {
+        self.fixed.contains(id)
+    }
+
+    /// Shows the region of `id` as is, or follows faces in it again.
+    pub fn toggle_fixed(&mut self, id: &str, cx: &mut Context<Self>) {
+        let on = !self.fixed.remove(id);
+        if on {
+            self.fixed.insert(id.to_string());
+        }
+        self.ingest.set_fixed(id, on);
         self.changed(cx);
     }
 
@@ -826,6 +856,8 @@ impl Editor {
         self.targets.remove(id);
         self.regions.remove(id);
         self.ingest.set_region(id, None);
+        self.fixed.remove(id);
+        self.ingest.set_fixed(id, false);
         if self.renaming.as_deref() == Some(id) {
             self.renaming = None;
         }

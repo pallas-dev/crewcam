@@ -7,7 +7,11 @@ use crewcam_layout::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, fs, io, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,6 +33,8 @@ pub struct Saved {
     pub targets: HashMap<String, Vec<f32>>,
     /// Priority region per source: x, y, w, h normalized to its video frame.
     pub regions: HashMap<String, [f32; 4]>,
+    /// Sources whose region is shown as is, without looking for faces.
+    pub fixed: HashSet<String>,
     /// Don't show the how-to when starting.
     pub skip_guide: bool,
 }
@@ -47,6 +53,7 @@ impl Default for Saved {
             spout: true,
             targets: HashMap::new(),
             regions: HashMap::new(),
+            fixed: HashSet::new(),
             skip_guide: false,
         }
     }
