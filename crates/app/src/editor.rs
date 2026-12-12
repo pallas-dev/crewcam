@@ -88,13 +88,6 @@ pub struct Picker {
     pub bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
-/// How OBS gets the picture, as the link dialog explains it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Link {
-    Spout,
-    Web,
-}
-
 pub struct PickerView {
     pub image: Arc<RenderImage>,
     pub width: u32,
@@ -119,8 +112,8 @@ pub struct Editor {
     /// Source being renamed, and its name field.
     pub renaming: Option<String>,
     pub rename_input: Entity<TextInput>,
-    /// The “connect to OBS” dialog, open on this method.
-    pub link: Option<Link>,
+    /// The 「연동하기」 dialog (how to receive the Spout2 output) is open.
+    pub link_open: bool,
     /// It opened because start was pressed (offers not to show it again).
     pub link_on_start: bool,
     pub skip_guide: bool,
@@ -240,7 +233,7 @@ impl Editor {
             input_error: None,
             renaming: None,
             rename_input,
-            link: None,
+            link_open: false,
             link_on_start: false,
             skip_guide: saved.skip_guide,
             size_input,
@@ -781,12 +774,12 @@ impl Editor {
 
     // ---- start / stop -----------------------------------------------------------
 
-    /// Starts receiving and sending to OBS, with the how-to unless turned off.
+    /// Starts receiving and sending over Spout2, with the how-to unless turned off.
     pub fn start(&mut self, cx: &mut Context<Self>) {
         self.receive = true;
         self.spout = true;
         if !self.skip_guide {
-            self.link = Some(Link::Spout);
+            self.link_open = true;
             self.link_on_start = true;
         }
         self.changed(cx);
@@ -798,20 +791,15 @@ impl Editor {
         self.changed(cx);
     }
 
-    /// Opens the “connect to OBS” dialog from its button.
+    /// Opens the 「연동하기」 dialog from its button.
     pub fn open_link(&mut self, cx: &mut Context<Self>) {
-        self.link = Some(Link::Spout);
+        self.link_open = true;
         self.link_on_start = false;
         cx.notify();
     }
 
-    pub fn set_link(&mut self, link: Link, cx: &mut Context<Self>) {
-        self.link = Some(link);
-        cx.notify();
-    }
-
     pub fn close_link(&mut self, cx: &mut Context<Self>) {
-        self.link = None;
+        self.link_open = false;
         cx.notify();
     }
 

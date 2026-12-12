@@ -1,0 +1,99 @@
+# Builds the Windows installer and zip, and publishes them as a GitHub
+# Release when a version tag is pushed:
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# The tag must match workspace.package.version in Cargo.toml. Run it by
+# hand (Actions → Release → Run workflow) to only build: the files are
+# then attached to the run as an artifact, and no release is made.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' |
+              Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $v) { throw "workspace version not found in Cargo.toml" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -ne "v$v") {
+            throw "tag ${{ github.ref_name }} does not match Cargo.toml version $v (expected v$v)"
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup not installed" }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build installer and zip
+        shell: pwsh
+        run: ./packaging/package.ps1
+
+      - name: Check the installer was made
+        shell: pwsh
+        run: |
+          $name = "crewcam-${{ steps.version.outputs.version }}-windows-x64"
+          foreach ($f in "$name-setup.exe", "$name.zip") {
+            if (-not (Test-Path "dist/$f")) { throw "dist/$f missing" }
+          }
+          Get-ChildItem dist -File | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crewcam-${{ steps.version.outputs.version }}-windows-x64
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $name = "crewcam-${{ steps.version.outputs.version }}-windows-x64"
+          $files = @("dist/$name-setup.exe", "dist/$name-setup.exe.sha256", "dist/$name.zip", "dist/$name.zip.sha256")
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # Re-run of the same tag: replace the files.
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "crewcam ${{ steps.version.outputs.version }}" --notes-file packaging/release-notes.md
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed" }

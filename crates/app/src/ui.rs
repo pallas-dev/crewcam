@@ -6,7 +6,7 @@
 
 use crate::{
     assets::{Icon, LOGO, icon},
-    editor::{Editor, IngestView, Link, SourceStatus},
+    editor::{Editor, IngestView, SourceStatus},
     ingest::{FaceState, IngestState},
     state::{FaceSize, Faces, Sharpen},
     text_input::TextInput,
@@ -580,7 +580,7 @@ impl Render for Editor {
             .when(self.renaming.is_some(), |d| {
                 d.child(self.rename_overlay(&t, cx))
             })
-            .when(self.link.is_some(), |d| d.child(self.link_overlay(&t, cx)))
+            .when(self.link_open, |d| d.child(self.link_overlay(&t, cx)))
     }
 }
 
@@ -1881,7 +1881,7 @@ impl Editor {
         )
     }
 
-    /// The name OBS lists: the one actually in use once sending started
+    /// The sender name receivers list: the one actually in use once sending started
     /// (another program may already hold the default).
     fn sender_label(&self) -> &str {
         match &self.output_state {
@@ -1890,56 +1890,10 @@ impl Editor {
         }
     }
 
-    /// How to get crewcam into OBS: pick a method, then its steps. Opens
+    /// How to receive crewcam in a broadcast program over Spout2. Opens
     /// from 「연동하기」 and, unless turned off, when starting.
     fn link_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
-        let link = self.link.unwrap_or(Link::Spout);
         let accent = t.accent;
-        let method =
-            |i: usize, which: Link, glyph: Icon, title: &'static str, sub: &'static str| {
-                let on = link == which;
-                let hover = t.fill_hover;
-                div()
-                    .id(("link", i))
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .p_3()
-                    .rounded(px(12.0))
-                    .border_1()
-                    .cursor_pointer()
-                    .map(|d| {
-                        if on {
-                            d.bg(rgb(t.accent_weak)).border_color(rgb(accent))
-                        } else {
-                            d.bg(rgb(t.fill))
-                                .border_color(transparent_black())
-                                .hover(move |s| s.bg(rgb(hover)))
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_link(which, cx)))
-                    .child(if on {
-                        icon_tile(glyph, t.surface, accent)
-                    } else {
-                        icon_tile(glyph, t.surface, t.text_sub)
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(if on { t.accent_weak_text } else { t.text }))
-                                    .child(title),
-                            )
-                            .child(hint(t, sub)),
-                    )
-            };
-
         let step = |i: usize, title: &'static str, body: String| {
             div()
                 .flex()
@@ -1976,10 +1930,9 @@ impl Editor {
                 )
         };
 
-        let body = match link {
-            Link::Spout => {
-                let (status, sending, failed) = self.spout_status();
-                div()
+        let body = {
+            let (status, sending, failed) = self.spout_status();
+            div()
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -2019,34 +1972,6 @@ impl Editor {
                         "소스는 1920×1080이에요. 캔버스와 같은 크기면 그대로 두고, 다르면 소스를 화면 크기에 맞춰요."
                             .into(),
                     ))
-            }
-            Link::Web => div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_4()
-                .rounded(px(12.0))
-                .bg(rgb(t.fill))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(Icon::Globe, px(18.0), t.text_sub))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("아직 준비 중이에요"))
-                        .child(badge("준비 중", t.surface, t.text_muted)),
-                )
-                .child(
-                    div()
-                        .text_size(size::caption())
-                        .text_color(rgb(t.text_sub))
-                        .line_height(px(20.0))
-                        .child("방송 프로그램의 「브라우저」 소스에 crewcam 주소를 넣어 연결하는 방식이에요. 다른 PC에서 받거나 Spout2를 못 쓰는 환경을 위한 것인데, 아직 crewcam이 화면을 웹으로 내보내지 못해요."),
-                )
-                .child(hint(
-                    t,
-                    "지금은 같은 PC라면 Spout2로 연결하세요. 지연이 가장 적고 투명 배경도 그대로 나가요.",
-                )),
         };
 
         Self::dialog(
@@ -2063,28 +1988,9 @@ impl Editor {
                 .when(self.link_on_start, |d| {
                     d.child(caption(
                         t,
-                        "방송을 받아 Spout2로 보내기 시작했어요. 연결 방법을 골라요.",
+                        "방송을 받아 Spout2로 보내기 시작했어요. 방송 프로그램에서 이렇게 받아요.",
                     ))
                 })
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(method(
-                            0,
-                            Link::Spout,
-                            Icon::Broadcast,
-                            "Spout2",
-                            "같은 PC · 추천",
-                        ))
-                        .child(method(
-                            1,
-                            Link::Web,
-                            Icon::Globe,
-                            "웹 브라우저 소스",
-                            "주소로 연결 · 준비 중",
-                        )),
-                )
                 .child(body)
                 .child(
                     div()

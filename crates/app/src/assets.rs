@@ -39,7 +39,6 @@ icons! {
     Eye => "eye",
     EyeOff => "eye-off",
     FaceScan => "face-scan",
-    Globe => "globe",
     LayoutBottom => "layout-bottom",
     LayoutBottomLeft => "layout-bottom-left",
     LayoutBottomRight => "layout-bottom-right",
