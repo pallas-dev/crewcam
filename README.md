@@ -37,7 +37,7 @@ Phase 0 진행 중. 지금 동작하는 것:
   - 자체 제작 SVG 아이콘·로고 (`crates/app/assets`, 24px 그리드 아웃라인, 바이너리에 내장)
   - 소스·레이아웃·테마를 `%APPDATA%\crewcam\state.json`에 저장 (`CREWCAM_STATE`로 경로 변경 가능). 같은 PC에서 두 개를 띄울 때는 `CREWCAM_SPOUT_NAME`으로 송출자 이름을 바꿀 수 있음
 
-아직 없는 것: 웹소스·가상캠 출력. 계획은 [docs/PLAN.md](docs/PLAN.md).
+출력은 Spout2 하나만 씁니다(OBS·프릭샷 등). 계획은 [docs/PLAN.md](docs/PLAN.md).
 
 ```powershell
 # SOOP 조회만 따로 시험하기
