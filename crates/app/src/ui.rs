@@ -110,8 +110,12 @@ impl Render for Tooltip {
 }
 
 /// Builder for `.tooltip(...)`.
-fn tip(text: &'static str) -> impl Fn(&mut Window, &mut gpui::App) -> AnyView + 'static {
-    move |_, cx| cx.new(|_| Tooltip { text: text.into() }).into()
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut gpui::App) -> AnyView + 'static {
+    let text: SharedString = text.into();
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| Tooltip { text }).into()
+    }
 }
 
 /// Choice chip: gray fill, tinted blue when selected.
@@ -518,7 +522,8 @@ const SOFT_ZOOM: f32 = 1.5;
 fn describe_ingest(view: &IngestView) -> Option<String> {
     match &view.state {
         IngestState::Connecting | IngestState::Receiving => None,
-        IngestState::Retrying(_) => Some("다시 연결하는 중…".into()),
+        // The reason, e.g. that SOOP Live is not installed (retried on its own).
+        IngestState::Retrying(e) => Some(e.clone()),
         IngestState::Ended => Some("영상 없음".into()),
     }
 }
@@ -740,11 +745,15 @@ impl Editor {
                                 .child(badge(label, badge_bg, badge_fg)),
                         )
                         .when_some(meta, |d, meta| {
+                            // Full text on hover: reasons can be longer than the row.
+                            let full = meta.clone();
                             d.child(
                                 div()
+                                    .id(("meta", i))
                                     .text_size(size::tiny())
                                     .text_color(rgb(t.text_muted))
                                     .truncate()
+                                    .tooltip(tip(full))
                                     .child(meta),
                             )
                         }),
