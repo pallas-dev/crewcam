@@ -585,14 +585,6 @@ impl Editor {
         true
     }
 
-    /// Name of the face detector the workers use, once one is running.
-    pub fn face_detector(&self) -> Option<&'static str> {
-        if !self.face_follow {
-            return None;
-        }
-        self.ingest_views.values().find_map(|v| v.stats.detector)
-    }
-
     pub fn set_face_follow(&mut self, on: bool, cx: &mut Context<Self>) {
         self.face_follow = on;
         self.changed(cx);
@@ -688,20 +680,6 @@ impl Editor {
             }
         })
         .detach();
-    }
-
-    /// Totals for the status bar: (receiving, Mbit/s, all hardware-decoded).
-    pub fn ingest_totals(&self) -> (usize, f32, bool) {
-        let receiving: Vec<&IngestView> = self
-            .ingest_views
-            .values()
-            .filter(|v| v.state == IngestState::Receiving)
-            .collect();
-        (
-            receiving.len(),
-            receiving.iter().map(|v| v.stats.mbps).sum(),
-            receiving.iter().all(|v| v.stats.hardware),
-        )
     }
 
     // ---- adding / removing sources ----------------------------------------

@@ -6,7 +6,7 @@
 
 use crate::{
     assets::{Icon, LOGO, icon},
-    editor::{Editor, IngestView, Link, REFRESH_EVERY, SourceStatus},
+    editor::{Editor, IngestView, Link, SourceStatus},
     ingest::{FaceState, IngestState},
     state::{FaceSize, Faces, Sharpen},
     text_input::TextInput,
@@ -535,17 +535,10 @@ const CARD_PAD: f32 = 20.0;
 const FRAME_PAD: f32 = 16.0;
 /// Horizontal space the center column spends around the canvas.
 const CENTER_CHROME_W: f32 = BODY_PAD * 4.0 + CARD_PAD * 2.0 + FRAME_PAD * 2.0 + 2.0;
-/// Vertical space taken by everything except the canvas: top bar, status
-/// bar, paddings, the title row, the size bar and the gaps between them.
-const CENTER_CHROME_H: f32 = 57.0
-    + 34.0
-    + BODY_PAD * 2.0
-    + CARD_PAD * 2.0
-    + FRAME_PAD * 2.0
-    + 32.0
-    + 16.0
-    + CONTROL_H
-    + 16.0;
+/// Vertical space taken by everything except the canvas: top bar,
+/// paddings, the title row, the size bar and the gaps between them.
+const CENTER_CHROME_H: f32 =
+    57.0 + BODY_PAD * 2.0 + CARD_PAD * 2.0 + FRAME_PAD * 2.0 + 32.0 + 16.0 + CONTROL_H + 16.0;
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -574,7 +567,6 @@ impl Render for Editor {
                     .child(self.center(&t, preview, cx))
                     .child(self.inspector(&t, cx)),
             )
-            .child(self.status_bar(&t))
             .relative()
             .when(self.picker.is_some(), |d| {
                 d.child(self.picker_overlay(
@@ -631,11 +623,11 @@ impl Editor {
                 plain_button(t, "stop", "")
                     .child(icon(Icon::Stop, px(16.0), t.text_sub))
                     .child("중지")
-                    .tooltip(tip("방송 받기와 OBS 송출을 멈춰요"))
+                    .tooltip(tip("방송 받기와 송출을 멈춰요"))
                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
             } else {
                 primary_button(t, "start", Icon::Play, "시작")
-                    .tooltip(tip("방송을 받아 OBS로 보내기 시작해요"))
+                    .tooltip(tip("방송을 받아 Spout2로 보내기 시작해요"))
                     .on_click(cx.listener(|this, _, _, cx| this.start(cx)))
             })
             .child(
@@ -1430,7 +1422,7 @@ impl Editor {
             .border_t_1()
             .border_color(rgb(t.border))
             .child(
-                output_row(t, Icon::Broadcast, "OBS 출력", status.into(), sending)
+                output_row(t, Icon::Broadcast, "Spout2 출력", status.into(), sending)
                     .when(failed, |d| d.child(badge("오류", t.error_bg, t.error))),
             )
             .child(
@@ -2004,27 +1996,27 @@ impl Editor {
                     .child(step(
                         0,
                         "Spout2 플러그인",
-                        "OBS 소스 목록에 「Spout2 Capture」가 없으면 obs-spout2-plugin을 먼저 설치하고 OBS를 다시 켜요."
+                        "방송 프로그램에 Spout2 소스가 없으면 Spout2 플러그인을 먼저 설치하고 프로그램을 다시 켜요."
                             .into(),
                     ))
                     .child(step(
                         1,
                         "소스 추가",
                         format!(
-                            "OBS 소스 목록의 「+」 → 「Spout2 Capture」 → Spout Senders에서 「{}」을 골라요.",
+                            "방송 프로그램에서 Spout2 소스를 추가하고, 송출자 목록에서 「{}」을 골라요.",
                             self.sender_label()
                         ),
                     ))
                     .child(step(
                         2,
                         "투명 배경 켜기",
-                        "같은 속성 창에서 Composite mode를 「Default」로 바꿔요. 기본값(Opaque)이면 배경이 검게 나와요."
+                        "소스 설정에 합성 방식(Composite mode)이 있으면 「Default」로 바꿔요. 불투명(Opaque)이면 배경이 검게 나와요."
                             .into(),
                     ))
                     .child(step(
                         3,
                         "화면 맞추기",
-                        "소스는 1920×1080이에요. 캔버스가 같은 크기면 그대로 두고, 다르면 소스를 우클릭 → 변환 → 화면에 맞추기."
+                        "소스는 1920×1080이에요. 캔버스와 같은 크기면 그대로 두고, 다르면 소스를 화면 크기에 맞춰요."
                             .into(),
                     ))
             }
@@ -2049,11 +2041,11 @@ impl Editor {
                         .text_size(size::caption())
                         .text_color(rgb(t.text_sub))
                         .line_height(px(20.0))
-                        .child("OBS 「브라우저」 소스에 crewcam 주소를 넣어 연결하는 방식이에요. 다른 PC의 OBS나 Spout2 플러그인을 못 쓰는 환경을 위한 것인데, 아직 crewcam이 화면을 웹으로 내보내지 못해요."),
+                        .child("방송 프로그램의 「브라우저」 소스에 crewcam 주소를 넣어 연결하는 방식이에요. 다른 PC에서 받거나 Spout2를 못 쓰는 환경을 위한 것인데, 아직 crewcam이 화면을 웹으로 내보내지 못해요."),
                 )
                 .child(hint(
                     t,
-                    "지금은 같은 PC의 OBS라면 Spout2로 연결하세요. 지연이 가장 적고 투명 배경도 그대로 나가요.",
+                    "지금은 같은 PC라면 Spout2로 연결하세요. 지연이 가장 적고 투명 배경도 그대로 나가요.",
                 )),
         };
 
@@ -2064,14 +2056,14 @@ impl Editor {
                 .child(Self::dialog_title(
                     t,
                     Icon::Broadcast,
-                    "OBS 연동하기",
+                    "연동하기",
                     icon_button(t, "link-close", Icon::Close, "닫기")
                         .on_click(cx.listener(|this, _, _, cx| this.close_link(cx))),
                 ))
                 .when(self.link_on_start, |d| {
                     d.child(caption(
                         t,
-                        "방송을 받아 OBS로 보내기 시작했어요. 연결 방법을 골라요.",
+                        "방송을 받아 Spout2로 보내기 시작했어요. 연결 방법을 골라요.",
                     ))
                 })
                 .child(
@@ -2083,7 +2075,7 @@ impl Editor {
                             Link::Spout,
                             Icon::Broadcast,
                             "Spout2",
-                            "같은 PC의 OBS · 추천",
+                            "같은 PC · 추천",
                         ))
                         .child(method(
                             1,
@@ -2139,89 +2131,5 @@ impl Editor {
                         ),
                 ),
         )
-    }
-
-    fn status_bar(&self, t: &Theme) -> Div {
-        let live = self.status.values().filter(|s| s.is_live()).count();
-        let checking = self
-            .status
-            .values()
-            .filter(|s| matches!(s, SourceStatus::Checking))
-            .count();
-        let faint = t.text_faint;
-        let item = move |glyph: Icon, text: String| {
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(icon(glyph, px(14.0), faint))
-                .child(text)
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_5()
-            .h(px(34.0))
-            .px_5()
-            .bg(rgb(t.surface))
-            .border_t_1()
-            .border_color(rgb(t.border))
-            .text_size(size::tiny())
-            .text_color(rgb(t.text_muted))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().size(px(6.0)).rounded_full().bg(rgb(if live > 0 {
-                        t.live_fg
-                    } else {
-                        t.text_faint
-                    })))
-                    .child(format!("LIVE {live}/{}", self.sources.len())),
-            )
-            .when(checking > 0, |d| {
-                d.child(format!("SOOP 조회 중 {checking}"))
-            })
-            .child(item(
-                Icon::Refresh,
-                format!("{}초마다 상태 갱신", REFRESH_EVERY.as_secs()),
-            ))
-            .child(item(
-                Icon::Landscape,
-                format!(
-                    "출력 1920×1080 · {} · {}",
-                    kind_label(self.layout.kind),
-                    match self.layout.shape {
-                        SlotShape::Rect => "사각형",
-                        SlotShape::Circle => "원형",
-                    }
-                ),
-            ))
-            .child(item(
-                Icon::Video,
-                if !self.receive {
-                    "영상 수신 꺼짐".to_string()
-                } else {
-                    match self.ingest_totals() {
-                        (0, _, _) => "영상 수신 대기".to_string(),
-                        (n, mbps, _) => format!("영상 수신 {n}개 · {mbps:.1}Mbps"),
-                    }
-                },
-            ))
-            .when(self.receive && self.ingest_totals().0 > 0, |d| {
-                d.child(item(
-                    Icon::Cpu,
-                    if self.ingest_totals().2 {
-                        "GPU 디코딩"
-                    } else {
-                        "CPU 디코딩"
-                    }
-                    .to_string(),
-                ))
-            })
-            .when_some(self.face_detector(), |d, name| {
-                d.child(item(Icon::FaceScan, format!("얼굴 감지 {name}")))
-            })
     }
 }

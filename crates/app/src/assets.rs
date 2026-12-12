@@ -36,12 +36,10 @@ icons! {
     Broadcast => "broadcast",
     Check => "check",
     Close => "close",
-    Cpu => "cpu",
     Eye => "eye",
     EyeOff => "eye-off",
     FaceScan => "face-scan",
     Globe => "globe",
-    Landscape => "landscape",
     LayoutBottom => "layout-bottom",
     LayoutBottomLeft => "layout-bottom-left",
     LayoutBottomRight => "layout-bottom-right",
@@ -63,7 +61,6 @@ icons! {
     Stop => "stop",
     Sun => "sun",
     Users => "users",
-    Video => "video",
 }
 
 /// Full-color app logo (use with `img`, not `svg`, to keep its colors).
