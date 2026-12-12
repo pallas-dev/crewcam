@@ -132,8 +132,8 @@ impl FaceSize {
 #[serde(rename_all = "snake_case")]
 pub enum Sharpen {
     Off,
-    #[default]
     Low,
+    #[default]
     High,
 }
 
