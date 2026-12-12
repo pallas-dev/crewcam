@@ -12,8 +12,8 @@ use crewcam_decode::{
     nv12_to_bgra_scaled,
 };
 use crewcam_face::{
-    DETECT_WIDTH, Embedder, Embedding, Face, FaceDetector, Framing, Image, Rect, SAME_PERSON,
-    Tracker,
+    DETECT_WIDTH, Embedder, Embedding, Face, FaceDetector, FaceKind, Framing, Image, Rect,
+    SAME_PERSON, Tracker,
 };
 use crewcam_output::{Output, SENDER_NAME};
 use crewcam_source_soop::{
@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     mpsc::{self, Receiver, SyncSender, TrySendError},
 };
 use std::thread;
@@ -191,6 +191,8 @@ pub struct Ingest {
     regions: HashMap<String, Rect>,
     /// Sources whose region is shown as is, without looking for faces.
     fixed: HashSet<String>,
+    /// Kind of faces to look for per source, when not real people.
+    kinds: HashMap<String, FaceKind>,
 }
 
 impl Drop for Ingest {
@@ -224,6 +226,19 @@ impl Ingest {
             targets: HashMap::new(),
             regions: HashMap::new(),
             fixed: HashSet::new(),
+            kinds: HashMap::new(),
+        }
+    }
+
+    /// Looks for real faces, anime-style ones (VTuber avatars) or both in `id`.
+    pub fn set_kind(&mut self, id: &str, kind: FaceKind) {
+        if kind == FaceKind::Human {
+            self.kinds.remove(id);
+        } else {
+            self.kinds.insert(id.to_string(), kind);
+        }
+        if let Some(w) = self.workers.get(id) {
+            w.person.kind.store(kind_code(kind), Ordering::Relaxed);
         }
     }
 
@@ -310,6 +325,7 @@ impl Ingest {
                 target: Mutex::new(self.targets.get(id).cloned()),
                 region: Mutex::new(self.regions.get(id).copied()),
                 fixed: AtomicBool::new(self.fixed.contains(id)),
+                kind: AtomicU8::new(kind_code(self.kinds.get(id).copied().unwrap_or_default())),
                 want_snapshot: AtomicBool::new(false),
             };
             let worker = Worker {
@@ -429,6 +445,8 @@ pub struct PersonCtl {
     region: Mutex<Option<Rect>>,
     /// Show the region itself, without looking for faces.
     fixed: AtomicBool,
+    /// Kind of faces to look for, as [`kind_code`].
+    kind: AtomicU8,
     /// The editor wants a snapshot to pick from.
     want_snapshot: AtomicBool,
 }
@@ -440,6 +458,14 @@ impl PersonCtl {
 
     fn region(&self) -> Option<Rect> {
         self.region.lock().ok().and_then(|r| *r)
+    }
+
+    fn kind(&self) -> FaceKind {
+        match self.kind.load(Ordering::Relaxed) {
+            1 => FaceKind::Anime,
+            2 => FaceKind::Both,
+            _ => FaceKind::Human,
+        }
     }
 
     /// The region to show as is, if this source has one.
@@ -569,12 +595,13 @@ fn detect_loop(
 
     // Ends when the worker drops its sender.
     for job in jobs {
-        let Ok(mut faces) = detector.detect_faces(&job.small) else {
+        let kind = person.kind();
+        let Ok(mut faces) = detector.detect_kind(&job.small, kind) else {
             continue;
         };
         // A second, closer look inside the priority region.
         if let Some((image, region)) = &job.zoom
-            && let Ok(near) = detector.detect_faces(image)
+            && let Ok(near) = detector.detect_kind(image, kind)
         {
             faces = merge_zoomed(faces, near, *region);
         }
@@ -707,6 +734,15 @@ fn detect_loop(
         if let Ok(mut r) = result.lock() {
             *r = Some((follow, job.t));
         }
+    }
+}
+
+/// [`FaceKind`] as stored in an atomic.
+fn kind_code(kind: FaceKind) -> u8 {
+    match kind {
+        FaceKind::Human => 0,
+        FaceKind::Anime => 1,
+        FaceKind::Both => 2,
     }
 }
 

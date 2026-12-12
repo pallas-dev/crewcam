@@ -5,9 +5,13 @@
 //!   runtime built into Windows, and falls back to the built-in
 //!   `Windows.Media.FaceAnalysis.FaceDetector` if WinML is unavailable.
 //!   Either way there is no runtime DLL or model download to ship.
+//!   [`FaceKind::Anime`] adds an anime-style face model (deepghs, MIT, YOLOv8
+//!   family) for VTuber avatars, loaded the first time it is asked for.
 //! - [`Tracker`] turns noisy, occasional detections into a steady crop
 //!   rectangle that keeps one person framed head-and-shoulders.
 
+#[cfg(windows)]
+mod anime;
 #[cfg(windows)]
 mod detect;
 #[cfg(windows)]
@@ -97,6 +101,18 @@ impl Embedding {
     }
 }
 
+/// Real and anime faces together, largest first. Where both found the same
+/// face the real-face one stays: it has landmarks.
+fn merge(mut human: Vec<Face>, anime: Vec<Face>) -> Vec<Face> {
+    let extra: Vec<Face> = anime
+        .into_iter()
+        .filter(|a| human.iter().all(|h| h.rect.iou(&a.rect) < 0.3))
+        .collect();
+    human.extend(extra);
+    human.sort_by(|a, b| b.rect.area().total_cmp(&a.rect.area()));
+    human
+}
+
 /// Non-maximum suppression: keeps the best-scoring item of each group of
 /// overlapping boxes.
 pub(crate) fn nms<T>(
@@ -144,10 +160,25 @@ enum Backend {
     Windows(detect::WinDetector),
 }
 
+/// Which kind of faces to look for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FaceKind {
+    /// Real people (YuNet).
+    #[default]
+    Human,
+    /// Anime-style faces such as VTuber avatars.
+    Anime,
+    /// Both, for streams that mix the two.
+    Both,
+}
+
 /// Finds faces in video frames.
 pub struct FaceDetector {
     #[cfg(windows)]
     backend: Backend,
+    /// The anime model, loaded the first time it is asked for.
+    #[cfg(windows)]
+    anime: Option<Result<anime::AnimeFaces, String>>,
 }
 
 /// Detection width that works well with [`FaceDetector`]: webcam faces in a
@@ -162,7 +193,10 @@ impl FaceDetector {
                 Ok(y) => Backend::YuNet(y),
                 Err(_) => Backend::Windows(detect::WinDetector::new(16)?),
             };
-            Ok(Self { backend })
+            Ok(Self {
+                backend,
+                anime: None,
+            })
         }
         #[cfg(not(windows))]
         {
@@ -192,6 +226,37 @@ impl FaceDetector {
             .into_iter()
             .map(|f| f.rect)
             .collect())
+    }
+
+    /// Faces of `kind` in `image`, largest first. Anime faces come without
+    /// landmarks, so they cannot be identified. If the anime model cannot
+    /// load, its error is returned (for [`FaceKind::Both`], only when the
+    /// real-face pass finds nothing either).
+    pub fn detect_kind(&mut self, image: &Image, kind: FaceKind) -> Result<Vec<Face>, FaceError> {
+        #[cfg(windows)]
+        {
+            let human = match kind {
+                FaceKind::Anime => Vec::new(),
+                _ => self.detect_faces(image)?,
+            };
+            if kind == FaceKind::Human {
+                return Ok(human);
+            }
+            let anime = self
+                .anime
+                .get_or_insert_with(|| anime::AnimeFaces::new().map_err(|e| e.to_string()));
+            let drawn = match anime {
+                Ok(a) => a.detect(image)?,
+                Err(e) if human.is_empty() => return Err(FaceError::Init(e.clone())),
+                Err(_) => Vec::new(),
+            };
+            Ok(merge(human, drawn))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (image, kind);
+            Err(FaceError::Unsupported)
+        }
     }
 
     /// Faces in `image` with landmarks when available, largest first.

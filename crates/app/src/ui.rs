@@ -8,7 +8,7 @@ use crate::{
     assets::{Icon, LOGO, icon},
     editor::{Editor, IngestView, Link, PickMode, REFRESH_EVERY, SourceStatus},
     ingest::{FaceState, IngestState, PersonState},
-    state::FaceSize,
+    state::{FaceSize, Faces},
     text_input::TextInput,
     theme::{Theme, ThemeMode, font, size},
 };
@@ -1422,6 +1422,7 @@ impl Editor {
             None => self.region(&picker.id),
         };
         let has_region = self.region(&picker.id).is_some();
+        let kind = self.faces(&picker.id);
         let fixed = has_region && self.is_fixed(&picker.id);
         // Frame size that fits the window with the dialog's chrome around it.
         let max_w = (vw - 160.0).clamp(320.0, 960.0);
@@ -1494,7 +1495,7 @@ impl Editor {
                                     .tooltip(tip("이 얼굴을 우선으로"))
                             })
                             .when(!usable && !region_mode, |d| {
-                                d.tooltip(tip("얼굴이 작거나 가려져서 알아볼 수 없어요"))
+                                d.tooltip(tip("이 얼굴은 알아볼 수 없어요 (작거나 가려졌거나 버추얼 얼굴). 버추얼은 「우선 구역」을 쓰세요"))
                             })
                             .child(
                                 div()
@@ -1582,7 +1583,7 @@ impl Editor {
                 true,
             )),
             (None, Some(v)) if v.faces.is_empty() && !region_mode => Some((
-                "얼굴을 찾지 못했어요. 다시 캡처하거나 「우선 구역」으로 찾을 곳을 정해 보세요."
+                "얼굴을 찾지 못했어요. 버추얼이면 「얼굴 종류」를 버추얼로 바꾸고, 아니면 다시 캡처하거나 「우선 구역」으로 찾을 곳을 정해 보세요."
                     .into(),
                 false,
             )),
@@ -1688,7 +1689,31 @@ impl Editor {
                                 .on_click(cx.listener(|this, _, _, cx| this.close_picker(cx))),
                         ),
                 )
-                .child(tabs)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(tabs)
+                        .child(div().flex_1())
+                        .child(caption(t, "얼굴 종류"))
+                        .child(segmented(t).children(Faces::ALL.into_iter().enumerate().map(
+                            |(i, faces)| {
+                                let id = picker.id.clone();
+                                segment(t, ("faces", i), None, faces.label(), kind == faces)
+                                    .tooltip(tip(match faces {
+                                        Faces::Human => "실제 사람 얼굴을 찾아요",
+                                        Faces::Anime => {
+                                            "버추얼 아바타 같은 그림체 얼굴을 찾아요 (CPU를 더 써요)"
+                                        }
+                                        Faces::Both => "사람과 버추얼 얼굴을 모두 찾아요 (CPU를 더 써요)",
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_faces(&id, faces, cx)
+                                    }))
+                            },
+                        ))),
+                )
                 .child(frame)
                 .when(region_mode && has_region, |d| d.child(fixed_row))
                 .when_some(message, |d, (text, error)| {

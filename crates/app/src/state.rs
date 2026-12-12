@@ -35,6 +35,8 @@ pub struct Saved {
     pub regions: HashMap<String, [f32; 4]>,
     /// Sources whose region is shown as is, without looking for faces.
     pub fixed: HashSet<String>,
+    /// Kind of faces to look for per source; real people when missing.
+    pub faces: HashMap<String, Faces>,
     /// Don't show the how-to when starting.
     pub skip_guide: bool,
 }
@@ -54,7 +56,39 @@ impl Default for Saved {
             targets: HashMap::new(),
             regions: HashMap::new(),
             fixed: HashSet::new(),
+            faces: HashMap::new(),
             skip_guide: false,
+        }
+    }
+}
+
+/// Kind of faces looked for in one source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Faces {
+    #[default]
+    Human,
+    /// VTuber avatars and other anime-style faces.
+    Anime,
+    Both,
+}
+
+impl Faces {
+    pub const ALL: [Faces; 3] = [Faces::Human, Faces::Anime, Faces::Both];
+
+    pub fn kind(self) -> crewcam_face::FaceKind {
+        match self {
+            Faces::Human => crewcam_face::FaceKind::Human,
+            Faces::Anime => crewcam_face::FaceKind::Anime,
+            Faces::Both => crewcam_face::FaceKind::Both,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Faces::Human => "사람",
+            Faces::Anime => "버추얼",
+            Faces::Both => "둘 다",
         }
     }
 }

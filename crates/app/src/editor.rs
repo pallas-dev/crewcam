@@ -3,7 +3,7 @@
 use crate::{
     assets::Icon,
     ingest::{FaceState, Ingest, IngestState, SnapshotFace, Stats},
-    state::{self, FaceSize, Saved},
+    state::{self, FaceSize, Faces, Saved},
     text_input::{InputEvent, TextInput},
     theme::{Theme, ThemeMode},
 };
@@ -151,6 +151,8 @@ pub struct Editor {
     regions: HashMap<String, [f32; 4]>,
     /// Sources whose region is shown as is.
     fixed: HashSet<String>,
+    /// Kind of faces looked for per source (real people when missing).
+    faces: HashMap<String, Faces>,
     pub picker: Option<Picker>,
     /// Tab for the next picker opened.
     picker_mode: Option<PickMode>,
@@ -264,6 +266,7 @@ impl Editor {
             targets: saved.targets,
             regions: saved.regions,
             fixed: saved.fixed,
+            faces: saved.faces,
             picker: None,
             picker_mode: None,
             previews: HashMap::new(),
@@ -283,6 +286,9 @@ impl Editor {
         }
         for id in &editor.fixed {
             editor.ingest.set_fixed(id, true);
+        }
+        for (id, faces) in &editor.faces {
+            editor.ingest.set_kind(id, faces.kind());
         }
         editor.show_numbers(true, cx);
         editor.start_refresh_loop(cx);
@@ -314,6 +320,7 @@ impl Editor {
             targets: self.targets.clone(),
             regions: self.regions.clone(),
             fixed: self.fixed.clone(),
+            faces: self.faces.clone(),
             skip_guide: self.skip_guide,
         };
         if let Err(e) = state::save(&saved) {
@@ -537,6 +544,26 @@ impl Editor {
         self.ingest.set_region(id, None);
         self.fixed.remove(id);
         self.ingest.set_fixed(id, false);
+        self.changed(cx);
+    }
+
+    /// Kind of faces looked for in `id`.
+    pub fn faces(&self, id: &str) -> Faces {
+        self.faces.get(id).copied().unwrap_or_default()
+    }
+
+    /// Looks for real faces, VTuber avatars or both in `id`, and captures
+    /// the picker again so its boxes show what is found now.
+    pub fn set_faces(&mut self, id: &str, faces: Faces, cx: &mut Context<Self>) {
+        if faces == Faces::Human {
+            self.faces.remove(id);
+        } else {
+            self.faces.insert(id.to_string(), faces);
+        }
+        self.ingest.set_kind(id, faces.kind());
+        if self.picker.as_ref().is_some_and(|p| p.id == id) {
+            self.recapture(cx);
+        }
         self.changed(cx);
     }
 
@@ -858,6 +885,8 @@ impl Editor {
         self.ingest.set_region(id, None);
         self.fixed.remove(id);
         self.ingest.set_fixed(id, false);
+        self.faces.remove(id);
+        self.ingest.set_kind(id, Faces::Human.kind());
         if self.renaming.as_deref() == Some(id) {
             self.renaming = None;
         }
