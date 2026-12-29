@@ -6,7 +6,7 @@
 //!
 //! `SPOUT_NAME` overrides the sender name, so it can run next to the app.
 //! `FRAME` names a PNG laid over every slot; `LABEL` set to any of `center`,
-//! `top`, `left`, `right`, `outside`, `black` and `big` (e.g. `center,black`) and
+//! `top`, `left`, `right`, `outside`, `black`, `big`, `thin` and `heavy` (e.g. `center,black`) and
 //! `FONT` (a family name) change where and how names are drawn.
 //!
 //! Two slots, placed as the app would, show a 4-colour NV12 frame (red, green, blue, white quadrants);
@@ -14,7 +14,9 @@
 //! second slot has no face: it is filled black (the app's 「검은 화면」).
 
 use crewcam_decode::{GpuDevice, Nv12};
-use crewcam_layout::{Around, NamePos, NameSide, SlotLayout, SlotShape, arrange, name_width};
+use crewcam_layout::{
+    Around, NamePos, NameSide, NameWeight, SlotLayout, SlotShape, arrange, name_width,
+};
 use crewcam_output::{
     Faceless, Frame, LabelStyle, Layout, Output, OutputState, SENDER_NAME, Shape, Slot,
 };
@@ -133,6 +135,11 @@ fn main() {
         label: LabelStyle {
             color: if has("black") { 0x000000 } else { 0xFFFFFF },
             font: std::env::var("FONT").ok(),
+            weight: match () {
+                _ if has("thin") => NameWeight::Regular,
+                _ if has("heavy") => NameWeight::Heavy,
+                _ => NameWeight::Bold,
+            },
             size: place.name_px,
         },
         align: placed.align,

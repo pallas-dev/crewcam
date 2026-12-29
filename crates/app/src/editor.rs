@@ -15,8 +15,8 @@ use crewcam_decode::PreviewFrame;
 use crewcam_face::Rect as FaceRect;
 use crewcam_layout::{
     Around, Aspect, CANVAS, GAP_RANGE, LayoutKind, NAME_GAP_RANGE, NAME_PX_RANGE, NameColor,
-    NamePos, NameSide, NoFace, Placement, SLOT_SIZE_RANGE, SlotLayout, SlotShape, arrange,
-    name_width,
+    NamePos, NameSide, NameWeight, NoFace, Placement, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
+    arrange, name_width,
     order::{self, DropAction, SortMode, Source},
 };
 use crewcam_output::{
@@ -596,10 +596,9 @@ impl Editor {
     }
 
     fn widest(&self, names: &[&str]) -> f32 {
-        names
-            .iter()
-            .map(|n| name_width(n, self.layout.name_px))
-            .fold(0.0, f32::max)
+        // Thicker strokes take a little more room.
+        let px = self.layout.name_px * (1.0 + 2.0 * self.layout.name_weight.thicken());
+        names.iter().map(|n| name_width(n, px)).fold(0.0, f32::max)
     }
 
     /// Hands the output the current canvas: every on-air slot whose video
@@ -641,6 +640,7 @@ impl Editor {
             label: LabelStyle {
                 color: self.layout.name_color.0,
                 font: self.layout.name_font.clone(),
+                weight: self.layout.name_weight,
                 size: self.layout.name_px,
             },
             align: placed.align,
@@ -766,6 +766,11 @@ impl Editor {
     }
 
     // ---- name font -----------------------------------------------------------
+
+    pub fn set_name_weight(&mut self, weight: NameWeight, cx: &mut Context<Self>) {
+        self.layout.name_weight = weight;
+        self.changed(cx);
+    }
 
     /// Opens the font list with its search focused, or closes it.
     pub fn toggle_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {

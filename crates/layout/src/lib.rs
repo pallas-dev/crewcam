@@ -125,6 +125,30 @@ pub enum NameSide {
     Outside,
 }
 
+/// How thick the strokes of names are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameWeight {
+    Regular,
+    #[default]
+    Bold,
+    /// Heavier than the font's own bold, whatever weights it comes in.
+    Heavy,
+}
+
+impl NameWeight {
+    pub const ALL: [NameWeight; 3] = [NameWeight::Regular, NameWeight::Bold, NameWeight::Heavy];
+
+    /// How far strokes are thickened on each side beyond what the font has,
+    /// relative to the text size.
+    pub fn thicken(self) -> f32 {
+        match self {
+            NameWeight::Heavy => 0.03,
+            _ => 0.0,
+        }
+    }
+}
+
 /// Name text colour, `0xRRGGBB`, saved as `"#RRGGBB"`. Its outline is dark
 /// for light colours and light for dark ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +205,7 @@ pub struct SlotLayout {
     pub name_color: NameColor,
     /// Font family for names; `None` for the default.
     pub name_font: Option<String>,
+    pub name_weight: NameWeight,
     pub no_face: NoFace,
 }
 
@@ -228,6 +253,7 @@ impl Default for SlotLayout {
             name_gap: 12.0,
             name_color: NameColor::default(),
             name_font: None,
+            name_weight: NameWeight::default(),
             no_face: NoFace::Hide,
         }
     }
@@ -1214,6 +1240,7 @@ mod tests {
             serde_json::from_str(r#"{"name_side":"outside","name_size":"large"}"#).unwrap();
         assert_eq!(l.name_side, NameSide::Outside);
         assert_eq!((l.name_px, l.name_gap), (24.0, 12.0));
+        assert_eq!(l.name_weight, NameWeight::Bold, "as names were before");
     }
 
     #[test]

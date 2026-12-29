@@ -1,7 +1,7 @@
-//! Name labels: bold text with a soft outline in the opposite colour, drawn
+//! Name labels: text with a soft outline in the opposite colour, drawn
 //! once per name, size and colour with Direct2D/DirectWrite into a small texture the compositor reuses.
 
-use crewcam_layout::Rect;
+use crewcam_layout::{NameWeight, Rect};
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -44,6 +44,7 @@ pub struct LabelStyle {
     pub color: u32,
     /// Font family; the default one when `None` or not installed.
     pub font: Option<String>,
+    pub weight: NameWeight,
     /// Text size in canvas pixels.
     pub size: f32,
 }
@@ -53,6 +54,7 @@ impl Default for LabelStyle {
         Self {
             color: 0xFFFFFF,
             font: None,
+            weight: NameWeight::default(),
             size: 24.0,
         }
     }
@@ -63,6 +65,7 @@ struct Key {
     text: String,
     color: u32,
     font: Option<String>,
+    weight: NameWeight,
     /// Font size and maximum text width, whole pixels.
     size: u32,
     max_width: u32,
@@ -118,6 +121,7 @@ impl Labels {
             text: text.to_string(),
             color: style.color & 0xFF_FFFF,
             font: style.font.clone().filter(|f| self.installed(f)),
+            weight: style.weight,
             size: style.size.round().max(1.0) as u32,
             max_width: max_width.round().max(1.0) as u32,
         };
@@ -147,14 +151,19 @@ impl Labels {
 
     fn render(&self, device: &ID3D11Device, key: &Key) -> windows::core::Result<Label> {
         let size = key.size as f32;
-        let outline = (size * 0.07).max(1.5);
+        let thicken = size * key.weight.thicken();
+        let outline = (size * 0.07).max(1.5) + thicken;
         let pad = (outline * 2.0 + 2.0).ceil();
         unsafe {
             let family = key.font.as_deref().map(HSTRING::from);
             let format = self.dwrite.CreateTextFormat(
                 family.as_ref().unwrap_or(&self.font),
                 None,
-                DWRITE_FONT_WEIGHT_BOLD,
+                match key.weight {
+                    NameWeight::Regular => DWRITE_FONT_WEIGHT_NORMAL,
+                    NameWeight::Bold => DWRITE_FONT_WEIGHT_BOLD,
+                    NameWeight::Heavy => DWRITE_FONT_WEIGHT_BLACK,
+                },
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
@@ -230,35 +239,26 @@ impl Labels {
             target.BeginDraw();
             target.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
             // A soft outline from overlapping offset copies, a bit heavier below.
-            let o = outline;
-            let d = o * std::f32::consts::FRAC_1_SQRT_2;
-            for (dx, dy) in [
-                (o, 0.0),
-                (-o, 0.0),
-                (0.0, o),
-                (0.0, -o),
-                (d, d),
-                (-d, d),
-                (d, -d),
-                (-d, -d),
-                (0.0, o * 1.8),
-            ] {
+            let draw = |dx: f32, dy: f32, brush: &ID2D1SolidColorBrush| {
                 target.DrawTextLayout(
                     Vector2 {
                         X: pad + dx,
                         Y: pad + dy,
                     },
                     &layout,
-                    &shade,
+                    brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
-                );
+                )
+            };
+            for (dx, dy) in around(outline).into_iter().chain([(0.0, outline * 1.8)]) {
+                draw(dx, dy, &shade);
             }
-            target.DrawTextLayout(
-                Vector2 { X: pad, Y: pad },
-                &layout,
-                &fill,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-            );
+            if thicken > 0.0 {
+                for (dx, dy) in around(thicken) {
+                    draw(dx, dy, &fill);
+                }
+            }
+            draw(0.0, 0.0, &fill);
             target.EndDraw(None, None)?;
 
             let mut view = None;
@@ -271,6 +271,21 @@ impl Labels {
             })
         }
     }
+}
+
+/// Eight steps of `o` in every direction, for copies of the text around itself.
+fn around(o: f32) -> [(f32, f32); 8] {
+    let d = o * std::f32::consts::FRAC_1_SQRT_2;
+    [
+        (o, 0.0),
+        (-o, 0.0),
+        (0.0, o),
+        (0.0, -o),
+        (d, d),
+        (-d, d),
+        (d, -d),
+        (-d, -d),
+    ]
 }
 
 /// `0xRRGGBB` as 0..1 channels.

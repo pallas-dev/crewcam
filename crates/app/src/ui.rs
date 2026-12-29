@@ -14,8 +14,8 @@ use crate::{
     theme::{Theme, ThemeMode, font, size},
 };
 use crewcam_layout::{
-    Aspect, CANVAS, LayoutKind, NamePos, NameSide, NoFace, Rect, Side, SlotLayout, SlotShape,
-    Split,
+    Aspect, CANVAS, LayoutKind, NamePos, NameSide, NameWeight, NoFace, Rect, Side, SlotLayout,
+    SlotShape, Split,
     order::{self, DropAction, SortMode},
 };
 use crewcam_output::OutputState;
@@ -253,31 +253,41 @@ fn name_tag(
     } else {
         0xFFFFFF80
     };
-    let o = (layout.name_px * scale * 0.06).max(0.5);
-    let outline = [(o, 0.0), (-o, 0.0), (0.0, o), (0.0, -o)].map(|(x, y)| {
-        div()
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .size_full()
-            .truncate()
-            .text_color(rgba(shade))
-            .child(name.clone())
-    });
+    let px_size = (layout.name_px * scale).max(6.0);
+    let thicken = px_size * layout.name_weight.thicken();
+    let copies = |o: f32, color: gpui::Rgba| {
+        [(o, 0.0), (-o, 0.0), (0.0, o), (0.0, -o)].map(|(x, y)| {
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .size_full()
+                .truncate()
+                .text_color(color)
+                .child(name.clone())
+        })
+    };
+    let outline = copies((px_size * 0.06).max(0.5) + thicken, rgba(shade));
+    let thick = (thicken > 0.0).then(|| copies(thicken, rgb(color)));
     let text = div()
         .relative()
         .max_w_full()
-        .text_size(px((layout.name_px * scale).max(6.0)))
+        .text_size(px(px_size))
         .line_height(relative(1.3))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(match layout.name_weight {
+            NameWeight::Regular => FontWeight::NORMAL,
+            NameWeight::Bold => FontWeight::BOLD,
+            NameWeight::Heavy => FontWeight::BLACK,
+        })
         .when_some(layout.name_font.clone(), |d, f| d.font_family(f))
         .children(outline)
+        .children(thick.into_iter().flatten())
         .child(
             div()
                 .relative()
                 .truncate()
                 .text_color(rgb(color))
-                .child(name),
+                .child(name.clone()),
         );
     align(
         div()
@@ -1666,6 +1676,25 @@ impl Editor {
                 Self::nudge_name_px,
                 cx,
             )))
+            .child(section("글자 굵기").child(segmented(t).children(
+                NameWeight::ALL.into_iter().map(|w| {
+                    let (label, weight) = match w {
+                        NameWeight::Regular => ("보통", FontWeight::NORMAL),
+                        NameWeight::Bold => ("굵게", FontWeight::BOLD),
+                        NameWeight::Heavy => ("더 굵게", FontWeight::BLACK),
+                    };
+                    segment(
+                        t,
+                        ("name-weight", w as usize),
+                        None,
+                        label,
+                        layout.name_weight == w,
+                    )
+                    .flex_1()
+                    .font_weight(weight)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_name_weight(w, cx)))
+                }),
+            )))
             .child(
                 section("글자 색")
                     .child(swatches)
@@ -1785,6 +1814,8 @@ impl Editor {
     /// The font in use; pressed, a search and the list of installed ones.
     fn font_picker(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         const ROW: f32 = 34.0;
+        /// Rows shown at once; more scroll.
+        const SHOWN: usize = 7;
         let label = |font: Option<&str>| match font {
             Some(f) => SharedString::from(font_label(f)),
             None => "기본".into(),
@@ -1874,7 +1905,7 @@ impl Editor {
                     .collect::<Vec<_>>()
             }),
         )
-        .h(px(ROW * (count as f32).clamp(1.0, 7.0)));
+        .h(px(ROW * count.clamp(1, SHOWN) as f32));
         div().flex().flex_col().gap_1p5().child(field).child(
             div()
                 .p(px(6.0))
@@ -1890,7 +1921,15 @@ impl Editor {
                     if count == 0 {
                         d.child(div().p_2().child(hint(t, "맞는 폰트가 없어요")))
                     } else {
-                        d.child(rows)
+                        // GPUI hands a scroll on to whatever is behind, which
+                        // would move the inspector along with the list.
+                        d.child(
+                            div()
+                                .when(count > SHOWN, |d| {
+                                    d.on_scroll(|_, _, cx| cx.stop_propagation())
+                                })
+                                .child(rows),
+                        )
                     }
                 }),
         )
