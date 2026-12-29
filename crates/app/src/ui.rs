@@ -2425,11 +2425,7 @@ impl Editor {
                                 .text_color(rgb(t.on_accent))
                                 .text_size(size::tiny())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(if fixed {
-                                    "고정 구역"
-                                } else {
-                                    "우선 구역"
-                                }),
+                                .child("우선 구역"),
                         ),
                 )
             })
@@ -2458,7 +2454,7 @@ impl Editor {
         let message: Option<(String, bool)> = match (&picker.error, &picker.view) {
             (Some(e), _) => Some((e.to_string(), true)),
             (None, Some(v)) if v.faces.is_empty() && !fixed => Some((
-                "얼굴을 찾지 못했어요. 버추얼이면 「얼굴 종류」를 버추얼로 바꾸거나, 아바타를 감싸게 구역을 그리고 「구역 그대로 보여주기」를 켜 보세요."
+                "얼굴을 찾지 못했어요. 버추얼이면 「얼굴 종류」를 버추얼로 바꾸거나, 아바타를 감싸게 구역을 그리고 「얼굴을 못 찾으면 구역 그대로 보여주기」를 켜 보세요."
                     .into(),
                 false,
             )),
@@ -2487,11 +2483,11 @@ impl Editor {
                             div()
                                 .text_size(size::caption())
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("얼굴을 찾지 않고 구역 그대로 보여주기"),
+                                .child("얼굴을 못 찾으면 구역 그대로 보여주기"),
                         )
                         .child(hint(
                             t,
-                            "버추얼(아바타)처럼 얼굴 인식이 안 되는 방송용이에요. 이 구역을 슬롯 모양에 맞춰 늘 그대로 내보내요.",
+                            "얼굴이 보이면 다른 슬롯과 같은 크기로 맞추고, 안 보이는 동안에는 숨기는 대신 이 구역을 슬롯 모양에 맞춰 내보내요.",
                         )),
                 )
                 .child(switch(t, "region-fixed", None, "", fixed).on_click(cx.listener(

@@ -59,7 +59,7 @@ pub enum FaceState {
     Starting,
     /// Following someone.
     Found,
-    /// Showing a fixed region; no face is looked for.
+    /// Nobody in view; showing the region instead.
     Fixed,
     /// Nobody in view; showing the whole frame.
     NotFound,
@@ -176,7 +176,7 @@ pub struct Ingest {
     output: Option<Arc<Output>>,
     /// Priority region per source, kept across worker restarts.
     regions: HashMap<String, Rect>,
-    /// Sources whose region is shown as is, without looking for faces.
+    /// Sources whose region is shown as is while no face is found in it.
     fixed: HashSet<String>,
     /// Kind of faces to look for per source, when not the default.
     kinds: HashMap<String, FaceKind>,
@@ -228,8 +228,8 @@ impl Ingest {
         }
     }
 
-    /// Shows the region of `id` as is instead of following faces in it, for
-    /// broadcasters the detector cannot see (VTuber avatars).
+    /// Shows the region of `id` while no face is found in it, for
+    /// broadcasters the detector often misses (some avatars).
     pub fn set_fixed(&mut self, id: &str, on: bool) {
         if on {
             self.fixed.insert(id.to_string());
@@ -404,7 +404,7 @@ type DetectResult = Arc<Mutex<Option<(Vec<Rect>, f64)>>>;
 pub struct PersonCtl {
     /// Priority region: only faces centred in it are followed.
     region: Mutex<Option<Rect>>,
-    /// Show the region itself, without looking for faces.
+    /// Show the region itself while no face is found in it.
     fixed: AtomicBool,
     /// Kind of faces to look for, as [`kind_code`].
     kind: AtomicU8,
@@ -425,7 +425,7 @@ impl PersonCtl {
         }
     }
 
-    /// The region to show as is, if this source has one.
+    /// The region to show while no face is found, if this source has one.
     fn fixed(&self) -> Option<Rect> {
         self.region().filter(|_| self.fixed.load(Ordering::Relaxed))
     }
@@ -811,9 +811,6 @@ fn session(
 }
 
 fn face_state(ctx: &WorkerCtx, face: &Option<FaceWorker>, follow: &Follow, t: f64) -> FaceState {
-    if ctx.person.fixed().is_some() {
-        return FaceState::Fixed;
-    }
     let Some(fw) = face else {
         return FaceState::Starting;
     };
@@ -821,12 +818,13 @@ fn face_state(ctx: &WorkerCtx, face: &Option<FaceWorker>, follow: &Follow, t: f6
         None => FaceState::Starting,
         Some(Err(e)) => FaceState::Unavailable(e),
         Some(Ok(_)) if follow.tracker.has_face(t) => FaceState::Found,
+        Some(Ok(_)) if ctx.person.fixed().is_some() => FaceState::Fixed,
         Some(Ok(_)) => FaceState::NotFound,
     }
 }
 
-/// Moves the crop for a new frame: follows the face, or shows the fixed
-/// region. Runs for every decoded frame, so the output
+/// Moves the crop for a new frame: follows the face, or shows the region
+/// kept for when there is none. Runs for every decoded frame, so the output
 /// moves smoothly at the full frame rate.
 fn update_crop(
     ctx: &WorkerCtx,
@@ -836,30 +834,29 @@ fn update_crop(
     t: f64,
 ) -> Rect {
     let aspect = ctx.settings.aspect().clamp(0.2, 5.0);
-    let crop = if let Some(region) = ctx.person.fixed() {
-        follow.shown = true;
-        fixed_crop(region, aspect, frame_aspect, ctx.settings.covered())
-    } else {
-        // Feed any new detection to the tracker.
-        let latest = face.and_then(|fw| fw.result.lock().ok().and_then(|r| r.clone()));
-        if let Some((faces, at)) = latest
-            && at > follow.fed
-        {
-            follow.tracker.update(&faces, frame_aspect, at);
-            follow.fed = at;
-        }
-        // Nobody in view: the slot goes off air rather than showing the whole
-        // frame. Without a working detector there is no telling, so it stays.
-        let blind = face.is_none_or(|fw| matches!(fw.status.lock().as_deref(), Ok(Some(Err(_)))));
-        let shown = blind || follow.tracker.has_face(t);
-        if shown && !follow.shown {
-            follow.tracker.snap();
-        }
-        follow.shown = shown;
-        follow.tracker.framing =
-            Framing::within(ctx.settings.face_height(), ctx.settings.covered());
-        follow.tracker.crop(aspect, frame_aspect, t)
-    };
+    // A region to fall back on keeps the slot on air when no face is found.
+    follow.tracker.home = ctx
+        .person
+        .fixed()
+        .map(|r| fixed_crop(r, aspect, frame_aspect, ctx.settings.covered()));
+    // Feed any new detection to the tracker.
+    let latest = face.and_then(|fw| fw.result.lock().ok().and_then(|r| r.clone()));
+    if let Some((faces, at)) = latest
+        && at > follow.fed
+    {
+        follow.tracker.update(&faces, frame_aspect, at);
+        follow.fed = at;
+    }
+    // Nobody in view: the slot goes off air rather than showing the whole
+    // frame. Without a working detector there is no telling, so it stays.
+    let blind = face.is_none_or(|fw| matches!(fw.status.lock().as_deref(), Ok(Some(Err(_)))));
+    let shown = blind || follow.tracker.home.is_some() || follow.tracker.has_face(t);
+    if shown && !follow.shown {
+        follow.tracker.snap();
+    }
+    follow.shown = shown;
+    follow.tracker.framing = Framing::within(ctx.settings.face_height(), ctx.settings.covered());
+    let crop = follow.tracker.crop(aspect, frame_aspect, t);
     follow.crop = crop;
     crop
 }
@@ -896,11 +893,9 @@ fn fixed_crop(region: Rect, aspect: f32, frame_aspect: f32, covered: [f32; 4]) -
 /// Hands a small copy of the frame to the detector a few times a second.
 fn send_detection(ctx: &WorkerCtx, fw: &FaceWorker, follow: &mut Follow, frame: &Nv12<'_>, t: f64) {
     let snapshot = ctx.person.want_snapshot.load(Ordering::Relaxed);
-    // A fixed region needs no faces (a snapshot still finds them for the picker).
-    let due = ctx.person.fixed().is_none()
-        && follow
-            .last_sent
-            .is_none_or(|s| s.elapsed() >= DETECT_INTERVAL);
+    let due = follow
+        .last_sent
+        .is_none_or(|s| s.elapsed() >= DETECT_INTERVAL);
     if !snapshot && !due {
         return;
     }

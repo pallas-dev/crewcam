@@ -11,9 +11,10 @@
 //!   crop does not wobble;
 //! - judges the face size by a trimmed mean of the last few detections, and
 //!   zooms only on a clear, lasting change, slower than it pans: detected
-//!   boxes swing Â±10% or more from one look to the next, and following that
+//!   boxes swing ±10% or more from one look to the next, and following that
 //!   made the zoom pump in and out;
-//! - falls back to the whole frame when nobody has been seen for a while.
+//! - falls back to the whole frame, or to [`Tracker::home`], when nobody has
+//!   been seen for a while.
 //!
 //! Internally positions are in frame-height units (x in `0..aspect`, y in
 //! `0..1`) so that distances mean the same on both axes.
@@ -68,6 +69,12 @@ const MATCH_DISTANCE: f32 = 1.2;
 const KEEP_LOST: f64 = 1.5;
 /// Show the whole frame after no face for this long (s).
 const RELEASE: f64 = 4.0;
+/// With a [`Tracker::home`] to go back to, a face is only framed once seen this
+/// many times, and kept in view this long after it was last seen (s): where
+/// the detector finds an avatar just now and then, the view must not keep
+/// zooming in and out.
+const HOME_SEEN: usize = 4;
+const HOME_RELEASE: f64 = 12.0;
 /// Easing time constant for panning (s).
 const EASE: f64 = 0.28;
 /// Easing time constant for zooming (s): slower, a size change is never sudden.
@@ -138,6 +145,9 @@ impl Followed {
 #[derive(Debug, Clone, Default)]
 pub struct Tracker {
     pub framing: Framing,
+    /// Crop to show while no face is framed (normalized, of the output's
+    /// shape), instead of the whole frame.
+    pub home: Option<Rect>,
     followed: Option<Followed>,
     /// Crop the view is easing towards.
     goal: Option<Rect>,
@@ -253,6 +263,14 @@ impl Tracker {
             .is_some_and(|f| t - f.last_seen < RELEASE)
     }
 
+    /// The face to frame at time `t`, if any.
+    fn framed(&self, t: f64) -> Option<&Followed> {
+        self.followed.as_ref().filter(|f| match self.home {
+            Some(_) => f.sizes.len() >= HOME_SEEN && t - f.last_seen < HOME_RELEASE,
+            None => t - f.last_seen < RELEASE,
+        })
+    }
+
     /// Crop height that frames a face `face_h` tall.
     fn crop_height(&self, face_h: f32, max_h: f32) -> f32 {
         let fr = &self.framing;
@@ -263,7 +281,7 @@ impl Tracker {
     /// of that height instead.
     fn ideal(&self, out_aspect: f32, frame_aspect: f32, t: f64, height: Option<f32>) -> Rect {
         let max_h = max_height(out_aspect, frame_aspect);
-        match self.followed.as_ref().filter(|f| t - f.last_seen < RELEASE) {
+        match self.framed(t) {
             Some(f) => {
                 let fr = &self.framing;
                 let h = height.unwrap_or_else(|| self.crop_height(f.face.h, max_h));
@@ -298,7 +316,10 @@ impl Tracker {
             self.current = None;
         }
 
+        let home = self.home.filter(|_| self.framed(t).is_none());
         let goal = match self.goal {
+            // Shown exactly as it is, however little it differs.
+            _ if home.is_some() => home.map_or(ideal, |h| to_units(&h, frame_aspect)),
             Some(g) => {
                 // Zoom and pan are judged apart: the zoom only on a clear
                 // size change, the position against the crop at the height
@@ -308,7 +329,7 @@ impl Tracker {
                 // the way instead of stopping at the first step. A newly
                 // followed face starts out following, while its size pools.
                 let max_h = max_height(out_aspect, frame_aspect);
-                let slow = match self.followed.as_ref().filter(|f| t - f.last_seen < RELEASE) {
+                let slow = match self.framed(t) {
                     Some(f) => self.crop_height(f.slow_h, max_h),
                     None => ideal.h,
                 };
@@ -383,6 +404,45 @@ mod tests {
     }
 
     const WIDE: f32 = 16.0 / 9.0;
+
+    #[test]
+    fn a_home_crop_is_shown_until_a_face_is_sure_and_after_it_is_gone() {
+        let home = Rect {
+            x: 0.6,
+            y: 0.3,
+            w: 0.7 / WIDE,
+            h: 0.7,
+        };
+        let mut tr = Tracker {
+            home: Some(home),
+            ..Tracker::default()
+        };
+        let same = |a: Rect, b: Rect| close(a.x, b.x) && close(a.y, b.y) && close(a.h, b.h);
+        assert!(same(tr.crop(1.0, WIDE, 0.0), home), "nobody yet");
+        // One look that finds something is not enough to leave it.
+        let f = face(0.85, 0.7, 0.15);
+        tr.update(&[f], WIDE, 0.0);
+        let step = |tr: &mut Tracker, from: f64, to: f64, faces: &[Rect]| {
+            let mut c = home;
+            for i in 0..((to - from) * 60.0) as usize {
+                let t = from + i as f64 / 60.0;
+                if i % 15 == 0 {
+                    tr.update(faces, WIDE, t);
+                }
+                c = tr.crop(1.0, WIDE, t);
+            }
+            c
+        };
+        assert!(same(step(&mut tr, 0.0, 3.0, &[]), home));
+        // Seen steadily, it is framed at the size any other slot gets.
+        let c = step(&mut tr, 3.0, 10.0, &[f]);
+        let mut other = Tracker::default();
+        let want = step(&mut other, 3.0, 10.0, &[f]);
+        assert!(close(c.h, want.h) && c.h < 0.5, "{c:?} {want:?}");
+        // Lost for a while: still there. Gone for good: back home.
+        assert!(close(step(&mut tr, 10.0, 18.0, &[]).h, c.h));
+        assert!(same(step(&mut tr, 18.0, 30.0, &[]), home));
+    }
 
     fn face(cx: f32, cy: f32, h: f32) -> Rect {
         // Square face box of height `h` (normalized) on a 16:9 frame.
@@ -471,7 +531,7 @@ mod tests {
 
     #[test]
     fn noisy_face_sizes_do_not_pump_the_zoom() {
-        // Box height jitters Â±12%, and one detection in ten is 35% too big
+        // Box height jitters ±12%, and one detection in ten is 35% too big
         // (the other model, a hand, a turned head).
         for seed in 1..=20 {
             let samples = run(seed, 20.0, (0.5, 0.45), |_, n| {

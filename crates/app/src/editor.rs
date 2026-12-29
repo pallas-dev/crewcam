@@ -251,7 +251,7 @@ pub struct Editor {
     pub output_state: Option<OutputState>,
     /// Priority region per source.
     regions: HashMap<String, [f32; 4]>,
-    /// Sources whose region is shown as is.
+    /// Sources whose region is shown while no face is found in it.
     fixed: HashSet<String>,
     /// Kind of faces looked for per source (real people when missing).
     faces: HashMap<String, Faces>,
@@ -1068,12 +1068,12 @@ impl Editor {
         self.changed(cx);
     }
 
-    /// Whether the region of `id` is shown as is (no face finding).
+    /// Whether the region of `id` is shown while no face is found in it.
     pub fn is_fixed(&self, id: &str) -> bool {
         self.fixed.contains(id)
     }
 
-    /// Shows the region of `id` as is, or follows faces in it again.
+    /// Turns showing the region of `id` while no face is found on or off.
     pub fn toggle_fixed(&mut self, id: &str, cx: &mut Context<Self>) {
         let on = !self.fixed.remove(id);
         if on {

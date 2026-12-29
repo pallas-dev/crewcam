@@ -31,7 +31,7 @@ pub struct Saved {
     pub spout: bool,
     /// Priority region per source: x, y, w, h normalized to its video frame.
     pub regions: HashMap<String, [f32; 4]>,
-    /// Sources whose region is shown as is, without looking for faces.
+    /// Sources whose region is shown as is while no face is found in it.
     pub fixed: HashSet<String>,
     /// Kind of faces to look for per source; [`Faces::default`] when missing.
     pub faces: HashMap<String, Faces>,
