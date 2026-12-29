@@ -15,6 +15,8 @@ pub mod compositor;
 mod labels;
 pub mod spout;
 
+pub use labels::{LabelStyle, gap as label_gap, inner_box as label_box, luma, text_size};
+
 use compositor::{Compositor, Draw, SourceTexture};
 use crewcam_decode::{GpuDevice, GpuFrame, Nv12};
 use spout::SpoutSender;
@@ -74,6 +76,54 @@ pub enum Faceless {
     Black,
 }
 
+/// A picture laid over every slot, stretched to fit it: typically a border
+/// with a see-through middle. Cheap to clone; equal only to its own clones.
+#[derive(Clone)]
+pub struct Frame(Arc<FrameData>);
+
+struct FrameData {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl Frame {
+    /// `rgba`: `width`Ã`height` pixels, straight (not premultiplied) alpha.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+        (width > 0 && height > 0 && rgba.len() == width as usize * height as usize * 4).then(|| {
+            Self(Arc::new(FrameData {
+                width,
+                height,
+                rgba,
+            }))
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.0.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.0.height
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        &self.0.rgba
+    }
+}
+
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Frame({}x{})", self.0.width, self.0.height)
+    }
+}
+
 /// The canvas: everything outside the slots is transparent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
@@ -84,6 +134,10 @@ pub struct Layout {
     pub faceless: Faceless,
     /// Contrast-adaptive sharpening of the video, 0 (off) to 1.
     pub sharpen: f32,
+    /// How names look and where they go.
+    pub label: LabelStyle,
+    /// Drawn over each slot, under its name.
+    pub frame: Option<Frame>,
 }
 
 impl Default for Layout {
@@ -95,6 +149,8 @@ impl Default for Layout {
             shape: Shape::Rect,
             faceless: Faceless::Hide,
             sharpen: 0.0,
+            label: LabelStyle::default(),
+            frame: None,
         }
     }
 }
@@ -506,7 +562,7 @@ fn render_loop(inner: Arc<Inner>) {
             let (Some(c), Some(s)) = (compositor.as_mut(), sender.as_mut()) else {
                 continue;
             };
-            match c.render(size.0, size.1, &draws) {
+            match c.render(size.0, size.1, &draws, layout.frame.as_ref(), &layout.label) {
                 Ok(canvas) => {
                     if s.send(inner.gpu.context(), &canvas) {
                         sent += 1;

@@ -77,6 +77,119 @@ pub enum NoFace {
     Black,
 }
 
+/// Where a slot's name sits: one of nine spots, corners and edges and the middle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NamePos {
+    TopLeft,
+    Top,
+    TopRight,
+    Left,
+    Center,
+    Right,
+    #[default]
+    BottomLeft,
+    Bottom,
+    BottomRight,
+}
+
+impl NamePos {
+    /// Row by row, as the picker shows them.
+    pub const ALL: [NamePos; 9] = [
+        NamePos::TopLeft,
+        NamePos::Top,
+        NamePos::TopRight,
+        NamePos::Left,
+        NamePos::Center,
+        NamePos::Right,
+        NamePos::BottomLeft,
+        NamePos::Bottom,
+        NamePos::BottomRight,
+    ];
+
+    /// Column (0 left, 1 middle, 2 right) and row (0 top, 1 middle, 2 bottom).
+    pub fn grid(self) -> (u8, u8) {
+        let i = NamePos::ALL.iter().position(|&p| p == self).unwrap_or(6) as u8;
+        (i % 3, i / 3)
+    }
+}
+
+/// Inside the slot, or just past its nearest edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameSide {
+    #[default]
+    Inside,
+    /// Above, below or beside the slot. The middle spot stays inside.
+    Outside,
+}
+
+/// Name text size, relative to the one picked from the slot height.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    Huge,
+}
+
+impl NameSize {
+    pub const ALL: [NameSize; 4] = [
+        NameSize::Small,
+        NameSize::Medium,
+        NameSize::Large,
+        NameSize::Huge,
+    ];
+
+    pub fn scale(self) -> f32 {
+        match self {
+            NameSize::Small => 0.75,
+            NameSize::Medium => 1.0,
+            NameSize::Large => 1.3,
+            NameSize::Huge => 1.65,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NameSize::Small => "작게",
+            NameSize::Medium => "보통",
+            NameSize::Large => "크게",
+            NameSize::Huge => "더 크게",
+        }
+    }
+}
+
+/// Name text colour, `0xRRGGBB`, saved as `"#RRGGBB"`. Its outline is dark
+/// for light colours and light for dark ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NameColor(pub u32);
+
+impl Default for NameColor {
+    fn default() -> Self {
+        NameColor(0xFFFFFF)
+    }
+}
+
+impl Serialize for NameColor {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("#{:06X}", self.0 & 0xFF_FFFF))
+    }
+}
+
+impl<'de> Deserialize<'de> for NameColor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let hex = s.trim().trim_start_matches('#');
+        match u32::from_str_radix(hex, 16) {
+            Ok(v) if hex.len() == 6 => Ok(NameColor(v)),
+            _ => Ok(NameColor::default()),
+        }
+    }
+}
+
 /// The arrangement and look of the slots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -96,6 +209,12 @@ pub struct SlotLayout {
     pub shape: SlotShape,
     /// Show each broadcaster's name on their slot.
     pub names: bool,
+    pub name_pos: NamePos,
+    pub name_side: NameSide,
+    pub name_size: NameSize,
+    pub name_color: NameColor,
+    /// Font family for names; `None` for the default.
+    pub name_font: Option<String>,
     pub no_face: NoFace,
 }
 
@@ -137,6 +256,11 @@ impl Default for SlotLayout {
             aspect: Aspect::SQUARE,
             shape: SlotShape::Rect,
             names: true,
+            name_pos: NamePos::BottomLeft,
+            name_side: NameSide::Inside,
+            name_size: NameSize::Medium,
+            name_color: NameColor::default(),
+            name_font: None,
             no_face: NoFace::Hide,
         }
     }
@@ -340,6 +464,25 @@ mod tests {
     use super::*;
 
     const EPS: f32 = 0.01;
+
+    #[test]
+    fn name_spots_map_to_the_grid() {
+        assert_eq!(NamePos::TopLeft.grid(), (0, 0));
+        assert_eq!(NamePos::Center.grid(), (1, 1));
+        assert_eq!(NamePos::Right.grid(), (2, 1));
+        assert_eq!(NamePos::BottomLeft.grid(), (0, 2));
+        assert_eq!(NamePos::BottomRight.grid(), (2, 2));
+    }
+
+    #[test]
+    fn name_colour_is_saved_as_hex() {
+        let s = serde_json::to_string(&NameColor(0xFFD43B)).unwrap();
+        assert_eq!(s, "\"#FFD43B\"");
+        let c: NameColor = serde_json::from_str("\"#ff8fc7\"").unwrap();
+        assert_eq!(c, NameColor(0xFF8FC7));
+        let bad: NameColor = serde_json::from_str("\"pink\"").unwrap();
+        assert_eq!(bad, NameColor::default());
+    }
 
     fn layout(kind: LayoutKind, size: f32, aspect: Aspect) -> SlotLayout {
         SlotLayout {

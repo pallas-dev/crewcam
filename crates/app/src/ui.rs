@@ -13,7 +13,8 @@ use crate::{
     theme::{Theme, ThemeMode, font, size},
 };
 use crewcam_layout::{
-    Aspect, CANVAS, LayoutKind, NoFace, SlotShape, compute,
+    Aspect, CANVAS, LayoutKind, NamePos, NameSide, NameSize, NoFace, SlotLayout, SlotShape,
+    compute,
     order::{self, DropAction, SortMode},
 };
 use crewcam_output::OutputState;
@@ -191,6 +192,123 @@ fn segment(
         let hover = t.fill_hover;
         base.hover(move |s| s.bg(rgb(hover)))
     }
+}
+
+/// Name colours on offer: white and black first, then a few that read on video.
+const NAME_COLORS: [(u32, &str); 8] = [
+    (0xFFFFFF, "흰색"),
+    (0x000000, "검은색"),
+    (0xFFD43B, "노랑"),
+    (0xFF8FC7, "분홍"),
+    (0xFF5C5C, "빨강"),
+    (0x5CC8FF, "하늘"),
+    (0x4BE0B0, "민트"),
+    (0xB59CFF, "보라"),
+];
+
+/// Korean fonts offered by name when installed: family, label.
+const KNOWN_FONTS: [(&str, &str); 16] = [
+    ("Pretendard", "프리텐다드"),
+    ("Malgun Gothic", "맑은 고딕"),
+    ("Noto Sans KR", "본고딕"),
+    ("NanumGothic", "나눔고딕"),
+    ("NanumSquare", "나눔스퀘어"),
+    ("NanumSquareRound", "나눔스퀘어라운드"),
+    ("NanumBarunGothic", "나눔바른고딕"),
+    ("NanumMyeongjo", "나눔명조"),
+    ("Black Han Sans", "검은고딕"),
+    ("Jua", "주아"),
+    ("Do Hyeon", "도현"),
+    ("Gmarket Sans", "지마켓 산스"),
+    ("Gulim", "굴림"),
+    ("Dotum", "돋움"),
+    ("Batang", "바탕"),
+    ("Gungsuh", "궁서"),
+];
+
+fn pos_label(pos: NamePos) -> &'static str {
+    match pos {
+        NamePos::TopLeft => "왼쪽 위",
+        NamePos::Top => "위 가운데",
+        NamePos::TopRight => "오른쪽 위",
+        NamePos::Left => "왼쪽 가운데",
+        NamePos::Center => "가운데",
+        NamePos::Right => "오른쪽 가운데",
+        NamePos::BottomLeft => "왼쪽 아래",
+        NamePos::Bottom => "아래 가운데",
+        NamePos::BottomRight => "오른쪽 아래",
+    }
+}
+
+/// Puts a flex container's content at column `col` and row `row` (0 start,
+/// 1 centre, 2 end).
+fn align<E: Styled>(e: E, col: u8, row: u8) -> E {
+    let e = match col {
+        0 => e.justify_start(),
+        1 => e.justify_center(),
+        _ => e.justify_end(),
+    };
+    match row {
+        0 => e.items_start(),
+        1 => e.items_center(),
+        _ => e.items_end(),
+    }
+}
+
+/// A slot's name in the preview, placed as the output places it (see
+/// `crewcam_output::labels::place`); `slot` in canvas pixels, `scale` to preview.
+fn name_tag(
+    layout: &SlotLayout,
+    circle: bool,
+    slot: [f32; 4],
+    scale: f32,
+    name: impl Into<SharedString>,
+) -> Div {
+    let [x, y, w, h] = slot;
+    let (col, row) = layout.name_pos.grid();
+    let outside = layout.name_side == NameSide::Outside && (col, row) != (1, 1);
+    let [ix, iy, iw, ih] = crewcam_output::label_box(slot, circle);
+    let gap = crewcam_output::label_gap(h) * scale;
+    let color = layout.name_color.0;
+    let light = crewcam_output::luma(color) > 0.45;
+    let text = crewcam_output::text_size(h) * layout.name_size.scale() * scale;
+    let pill = div()
+        .max_w(px(if outside { w } else { iw } * scale))
+        .px(px(3.0))
+        .rounded(px(4.0))
+        .bg(rgba(if light { 0x00000066 } else { 0xFFFFFF80 }))
+        .text_color(rgb(color))
+        .text_size(px(text.max(10.0)))
+        .font_weight(FontWeight::BOLD)
+        .when_some(layout.name_font.clone(), |d, f| d.font_family(f))
+        .truncate()
+        .child(name.into());
+    let area = div().absolute().flex();
+    let area = if !outside {
+        align(
+            area.left(px((ix - x) * scale))
+                .top(px((iy - y) * scale))
+                .w(px(iw * scale))
+                .h(px(ih * scale)),
+            col,
+            row,
+        )
+    } else if row == 1 {
+        let a = area.top_0().bottom_0().items_center();
+        if col == 0 {
+            a.right(px(w * scale + gap)).justify_end()
+        } else {
+            a.left(px(w * scale + gap))
+        }
+    } else {
+        let a = align(area.left_0().w(px(w * scale)), col, 1);
+        if row == 0 {
+            a.bottom(px(h * scale + gap))
+        } else {
+            a.top(px(h * scale + gap))
+        }
+    };
+    area.child(pill)
 }
 
 /// Height of every button, chip, segmented control and number field.
@@ -547,7 +665,9 @@ const CENTER_CHROME_H: f32 =
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme(window);
-        self.input.update(cx, |input, _| input.theme = t);
+        for input in [&self.input, &self.font_input, &self.concept_input] {
+            input.update(cx, |input, _| input.theme = t);
+        }
 
         let viewport = window.viewport_size();
         let preview = self.preview_size(f32::from(viewport.width), f32::from(viewport.height));
@@ -589,6 +709,9 @@ impl Render for Editor {
                 d.child(self.update_overlay(&t, cx))
             })
             .when(self.soop_missing, |d| d.child(self.soop_overlay(&t, cx)))
+            .when(self.ai_prompt_open, |d| {
+                d.child(self.ai_prompt_overlay(&t, cx))
+            })
             .when(self.close_prompt, |d| d.child(self.close_overlay(&t, cx)))
     }
 }
@@ -1003,57 +1126,62 @@ impl Editor {
                             ),
                     ),
                 })
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(4.0))
-                        .top(px(4.0))
-                        .h(px(18.0))
-                        .min_w(px(18.0))
-                        .px(px(5.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.0))
-                        .bg(rgb(if selected { t.accent } else { t.surface }))
-                        .text_color(rgb(if selected { t.on_accent } else { t.text_sub }))
-                        .text_size(size::tiny())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child((i + 1).to_string()),
-                )
-                // The name as the output draws it: bottom-left, or centred low in a circle.
-                .when(layout.names && !left_out, |d| {
-                    let inset = (r.h * 0.05).max(8.0) * scale;
-                    let text = (r.h * 0.085).clamp(16.0, 40.0) * scale;
-                    d.child(
+        });
+
+        // Over the slots, unclipped, as the output lays them: the frame (it may
+        // reach into a circle's corners), then the name. The number stays on top.
+        let frame = self.frame.as_ref().map(|f| f.image.clone());
+        let decor = air
+            .iter()
+            .zip(compute(layout, air.len()))
+            .enumerate()
+            .map(|(i, (s, r))| {
+                let faceless = self.faceless(&s.id);
+                let left_out = faceless && layout.no_face != NoFace::Black;
+                let selected = self.selected.as_deref() == Some(s.id.as_str());
+                div()
+                    .absolute()
+                    .left(px(r.x * scale))
+                    .top(px(r.y * scale))
+                    .w(px(r.w * scale))
+                    .h(px(r.h * scale))
+                    .when_some(frame.clone().filter(|_| !left_out), |d, image| {
+                        d.child(
+                            img(image)
+                                .absolute()
+                                .size_full()
+                                .object_fit(ObjectFit::Fill),
+                        )
+                    })
+                    // The name where the output draws it (see `crewcam_output::labels`).
+                    .when(layout.names && !left_out, |d| {
+                        d.child(name_tag(
+                            layout,
+                            circle,
+                            [r.x, r.y, r.w, r.h],
+                            scale,
+                            s.name.clone(),
+                        ))
+                    })
+                    .child(
                         div()
                             .absolute()
+                            .left(px(4.0))
+                            .top(px(4.0))
+                            .h(px(18.0))
+                            .min_w(px(18.0))
+                            .px(px(5.0))
                             .flex()
-                            .map(|d| {
-                                if circle {
-                                    d.left_0()
-                                        .right_0()
-                                        .justify_center()
-                                        .bottom(px(r.h * scale * 0.12))
-                                } else {
-                                    d.left(px(inset)).right(px(inset)).bottom(px(inset))
-                                }
-                            })
-                            .child(
-                                div()
-                                    .max_w(px(r.w * scale * if circle { 0.7 } else { 1.0 }))
-                                    .px(px(4.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgba(0x00000066))
-                                    .text_color(rgb(0xFFFFFF))
-                                    .text_size(px(text.max(12.0)))
-                                    .font_weight(FontWeight::BOLD)
-                                    .truncate()
-                                    .child(s.name.clone()),
-                            ),
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .bg(rgb(if selected { t.accent } else { t.surface }))
+                            .text_color(rgb(if selected { t.on_accent } else { t.text_sub }))
+                            .text_size(size::tiny())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child((i + 1).to_string()),
                     )
-                })
-        });
+            });
 
         card(t)
             .flex_1()
@@ -1114,7 +1242,8 @@ impl Editor {
                                     .child(icon(Icon::Users, px(32.0), t.text_faint))
                                     .child(caption(t, "송출할 방송이 없어요"))
                             })
-                            .children(slots),
+                            .children(slots)
+                            .children(decor),
                     ),
             )
             .child(self.size_bar(t, cx))
@@ -1259,6 +1388,8 @@ impl Editor {
                         },
                     ))),
             )
+            .when(layout.names, |d| d.child(self.name_section(t, cx)))
+            .child(self.frame_section(t, cx))
             .child(
                 div()
                     .flex()
@@ -1295,6 +1426,384 @@ impl Editor {
             .overflow_hidden()
             .child(body)
             .child(self.link_footer(t, cx))
+    }
+
+    /// Where names go and how they look; shown while names are on.
+    fn name_section(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let layout = &self.layout;
+        let section =
+            |label: &'static str| div().flex().flex_col().gap_2().child(caption(t, label));
+        let middle = layout.name_pos == NamePos::Center;
+
+        // 3×3 spots, each cell showing a little bar where the name would sit.
+        let spots = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .p_1()
+            .rounded(px(8.0))
+            .bg(rgb(t.fill))
+            .children(NamePos::ALL.chunks(3).enumerate().map(|(row, spots)| {
+                div()
+                    .flex()
+                    .gap_1()
+                    .children(spots.iter().enumerate().map(|(col, &pos)| {
+                        let on = layout.name_pos == pos;
+                        let hover = t.fill_hover;
+                        let cell = div()
+                            .id(("name-pos", row * 3 + col))
+                            .w(px(34.0))
+                            .h(px(24.0))
+                            .p(px(4.0))
+                            .flex()
+                            .rounded(px(5.0))
+                            .cursor_pointer()
+                            .bg(rgb(if on { t.accent } else { t.elevated }))
+                            .when(!on, |d| d.hover(move |s| s.bg(rgb(hover))))
+                            .tooltip(tip(pos_label(pos)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_name_pos(pos, cx)))
+                            .child(div().w(px(12.0)).h(px(4.0)).rounded(px(2.0)).bg(rgb(if on {
+                                t.on_accent
+                            } else {
+                                t.text_faint
+                            })));
+                        align(cell, col as u8, row as u8)
+                    }))
+            }));
+        let sides = segmented(t).children(
+            [(NameSide::Inside, "안쪽"), (NameSide::Outside, "바깥쪽")]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (side, label))| {
+                    let on = if middle {
+                        side == NameSide::Inside
+                    } else {
+                        layout.name_side == side
+                    };
+                    segment(t, ("name-side", i), None, label, on)
+                        .flex_1()
+                        .map(|d| {
+                            if middle && side == NameSide::Outside {
+                                d.opacity(0.35)
+                                    .cursor_default()
+                                    .tooltip(tip("가운데는 늘 슬롯 안쪽이에요"))
+                            } else {
+                                d.on_click(
+                                    cx.listener(move |this, _, _, cx| this.set_name_side(side, cx)),
+                                )
+                            }
+                        })
+                }),
+        );
+        let side_hint = if middle {
+            "가운데는 늘 슬롯 안쪽이에요"
+        } else if layout.name_side == NameSide::Outside {
+            "슬롯 위·아래·옆에 붙어요. 슬롯 간격이나 여백이 좁으면 겹칠 수 있어요."
+        } else {
+            "슬롯 안, 고른 자리에 나와요"
+        };
+
+        let swatches =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1p5()
+                .children(
+                    NAME_COLORS
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (color, label))| {
+                            let on = layout.name_color.0 == color;
+                            div()
+                                .id(("name-color", i))
+                                .size(px(24.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(rgb(color))
+                                .map(|d| {
+                                    if on {
+                                        d.border_2().border_color(rgb(t.accent))
+                                    } else {
+                                        d.border_1().border_color(rgb(t.border))
+                                    }
+                                })
+                                .tooltip(tip(label))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_name_color(color, cx)
+                                    }),
+                                )
+                        }),
+                );
+
+        // Fonts: the default, well-known Korean ones that are installed, the
+        // one in use, and whatever matches the search.
+        let current = layout.name_font.clone();
+        let mut fonts: Vec<(Option<SharedString>, SharedString)> = vec![(None, "기본".into())];
+        for (family, label) in KNOWN_FONTS {
+            // Windows may list a font under its Korean name.
+            if self.fonts.iter().any(|f| f == family || f == label) {
+                fonts.push((Some(family.into()), label.into()));
+            }
+        }
+        if let Some(f) = &current
+            && !fonts
+                .iter()
+                .any(|(fam, _)| fam.as_deref() == Some(f.as_str()))
+        {
+            fonts.push((Some(f.clone().into()), f.clone().into()));
+        }
+        let matches = self.font_matches(12, cx);
+        let chips = |list: Vec<(Option<SharedString>, SharedString)>, base: usize| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1p5()
+                .children(list.into_iter().enumerate().map(|(i, (family, label))| {
+                    let on = family.as_deref() == current.as_deref();
+                    let pick = family.as_ref().map(|f| f.to_string());
+                    chip(t, ("name-font", base + i), label, on)
+                        .when_some(family, |d, f| d.font_family(f))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_name_font(pick.clone(), cx)),
+                        )
+                }))
+        };
+        let found = matches.len();
+        let searching = !self.font_input.read(cx).text().trim().is_empty();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                section("이름 위치").child(
+                    div().flex().gap_3().child(spots).child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(sides)
+                            .child(hint(t, side_hint)),
+                    ),
+                ),
+            )
+            .child(section("글자 크기").child(segmented(t).children(
+                NameSize::ALL.into_iter().map(|size| {
+                    segment(
+                        t,
+                        ("name-size", size as usize),
+                        None,
+                        size.label(),
+                        layout.name_size == size,
+                    )
+                    .flex_1()
+                    .px_0()
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_name_size(size, cx)))
+                }),
+            )))
+            .child(section("글자 색").child(swatches))
+            .child(
+                section("폰트")
+                    .child(chips(fonts, 0))
+                    .child(self.font_input.clone())
+                    .when(searching, |d| {
+                        d.child(if found == 0 {
+                            hint(t, "맞는 폰트가 없어요")
+                        } else {
+                            chips(
+                                matches.into_iter().map(|f| (Some(f.clone()), f)).collect(),
+                                100,
+                            )
+                        })
+                    }),
+            )
+    }
+
+    /// 「프레임」: a PNG laid over every slot.
+    fn frame_section(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let ai = plain_button(t, "frame-ai", "AI 생성 프롬프트")
+            .on_click(cx.listener(|this, _, window, cx| this.open_ai_prompt(window, cx)));
+        let body = match &self.frame {
+            None => div()
+                .flex()
+                .gap_2()
+                .child(
+                    weak_button(t, "frame-pick", Icon::Plus, "PNG 불러오기")
+                        .flex_1()
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_frame(cx))),
+                )
+                .child(ai.flex_1()),
+            Some(f) => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(CONTROL_H))
+                                .flex_none()
+                                .rounded(px(6.0))
+                                .bg(rgb(t.fill))
+                                .child(
+                                    img(f.image.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(size::caption())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .truncate()
+                                        .child(f.name()),
+                                )
+                                .child(caption(t, format!("{}×{}", f.width, f.height))),
+                        )
+                        .child(
+                            plain_button(t, "frame-change", "바꾸기")
+                                .on_click(cx.listener(|this, _, _, cx| this.pick_frame(cx))),
+                        )
+                        .child(
+                            plain_button(t, "frame-clear", "없애기")
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_frame(cx))),
+                        ),
+                )
+                .child(ai),
+        };
+        let note: Div = match (&self.frame_error, &self.frame) {
+            (Some(e), _) => div()
+                .text_size(size::caption())
+                .text_color(rgb(t.error))
+                .child(e.clone()),
+            (None, Some(f)) if !f.clear => div()
+                .text_size(size::caption())
+                .text_color(rgb(t.warn))
+                .child("가운데가 투명하지 않아서 얼굴이 가려질 수 있어요. 가운데가 비어 있는 PNG를 써 주세요."),
+            _ => hint(
+                t,
+                "가운데가 투명한 PNG를 슬롯마다 크기에 맞춰 씌워요. 슬롯과 같은 비율로 만들면 늘어나지 않아요.",
+            ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(caption(t, "프레임"))
+            .child(body)
+            .child(note)
+    }
+
+    /// 「AI 생성 프롬프트」: an English prompt for an image AI, from a concept.
+    fn ai_prompt_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let prompt = self.ai_prompt(cx);
+        let empty = self.concept_input.read(cx).text().trim().is_empty();
+        let aspect = self.layout.aspect();
+        let shape = match self.layout.shape {
+            SlotShape::Rect => "사각형",
+            SlotShape::Circle => "원형",
+        };
+        Self::dialog(
+            t,
+            580.0,
+            div()
+                .child(Self::dialog_title(
+                    t,
+                    Icon::Pencil,
+                    "AI로 프레임 만들기",
+                    icon_button(t, "ai-close", Icon::Close, "닫기")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_ai_prompt(cx))),
+                ))
+                .child(
+                    div()
+                        .text_size(size::caption())
+                        .text_color(rgb(t.text_sub))
+                        .line_height(px(20.0))
+                        .child(format!(
+                            "컨셉만 적으면 ChatGPT 같은 이미지 AI에 붙여 넣을 영어 프롬프트가 완성돼요. 지금 슬롯 모양({}:{} {shape})은 자동으로 들어가요.",
+                            aspect.w, aspect.h
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(caption(t, "컨셉"))
+                        .child(self.concept_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(caption(t, "프롬프트 (영어 가이드라인 + 컨셉)"))
+                        .child(
+                            div()
+                                .id("ai-prompt-text")
+                                .max_h(px(240.0))
+                                .overflow_y_scroll()
+                                .p_3()
+                                .rounded(px(8.0))
+                                .bg(rgb(t.fill))
+                                .text_size(size::tiny())
+                                .line_height(px(18.0))
+                                .text_color(rgb(t.text_sub))
+                                .child(prompt),
+                        ),
+                )
+                .child(hint(
+                    t,
+                    "1. 프롬프트 복사  2. ChatGPT에 붙여 넣고 이미지 만들기  3. 받은 PNG를 「PNG 불러오기」로 넣기",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1())
+                        .child(
+                            plain_button(t, "ai-cancel", "닫기")
+                                .on_click(cx.listener(|this, _, _, cx| this.close_ai_prompt(cx))),
+                        )
+                        .child(
+                            primary_button(
+                                t,
+                                "ai-copy",
+                                Icon::Check,
+                                if self.ai_prompt_copied {
+                                    "복사했어요"
+                                } else {
+                                    "프롬프트 복사"
+                                },
+                            )
+                            .map(|d| {
+                                if empty {
+                                    d.opacity(0.4)
+                                        .cursor_default()
+                                        .tooltip(tip("먼저 컨셉을 적어 주세요"))
+                                } else {
+                                    d.on_click(
+                                        cx.listener(|this, _, _, cx| this.copy_ai_prompt(cx)),
+                                    )
+                                }
+                            }),
+                        ),
+                ),
+        )
     }
 
     /// − [number] + for a canvas-pixel value typed into `input`.

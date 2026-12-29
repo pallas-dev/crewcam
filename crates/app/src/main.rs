@@ -5,6 +5,7 @@
 mod assets;
 mod desktop;
 mod editor;
+mod frame;
 mod ingest;
 mod state;
 mod text_input;

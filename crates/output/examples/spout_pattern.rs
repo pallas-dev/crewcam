@@ -5,13 +5,18 @@
 //! ```
 //!
 //! `SPOUT_NAME` overrides the sender name, so it can run next to the app.
+//! `FRAME` names a PNG laid over every slot; `LABEL` set to any of `center`,
+//! `outside`, `black` and `big` (e.g. `center,black`) and `FONT` (a family name)
+//! change where and how names are drawn.
 //!
 //! Two slots show a 4-colour NV12 frame (red, green, blue, white quadrants);
 //! the second slot crops only its top-left (red) quarter. With `black`, the
 //! second slot has no face: it is filled black (the app's 「검은 화면」).
 
 use crewcam_decode::{GpuDevice, Nv12};
-use crewcam_output::{Faceless, Layout, Output, OutputState, SENDER_NAME, Shape, Slot};
+use crewcam_output::{
+    Faceless, Frame, LabelStyle, Layout, Output, OutputState, SENDER_NAME, Shape, Slot,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -64,6 +69,12 @@ fn main() {
     let gpu = Arc::new(GpuDevice::new().expect("gpu"));
     let name = std::env::var("SPOUT_NAME").unwrap_or_else(|_| SENDER_NAME.to_string());
     let output = Output::start(gpu, &name);
+    let label = std::env::var("LABEL").unwrap_or_default();
+    let overlay = std::env::var_os("FRAME").map(|path| {
+        let png = image::open(path).expect("FRAME png").into_rgba8();
+        let (w, h) = png.dimensions();
+        Frame::new(w, h, png.into_raw()).expect("frame")
+    });
     output.set_layout(Layout {
         width: 1920,
         height: 1080,
@@ -93,6 +104,19 @@ fn main() {
         },
         faceless: Faceless::Black,
         sharpen: 0.3,
+        label: LabelStyle {
+            col: if label.contains("center") { 1 } else { 0 },
+            row: 2,
+            outside: label.contains("outside"),
+            color: if label.contains("black") {
+                0x000000
+            } else {
+                0xFFFFFF
+            },
+            font: std::env::var("FONT").ok(),
+            scale: if label.contains("big") { 1.65 } else { 1.0 },
+        },
+        frame: overlay,
     });
     output.set_enabled(true);
     let black = std::env::args().nth(3).as_deref() == Some("black");

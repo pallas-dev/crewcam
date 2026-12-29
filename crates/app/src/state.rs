@@ -37,6 +37,8 @@ pub struct Saved {
     pub faces: HashMap<String, Faces>,
     /// Don't show the how-to when starting.
     pub skip_guide: bool,
+    /// PNG laid over every slot: crewcam's own copy, see [`crate::frame`].
+    pub frame: Option<PathBuf>,
 }
 
 impl Default for Saved {
@@ -55,6 +57,7 @@ impl Default for Saved {
             fixed: HashSet::new(),
             faces: HashMap::new(),
             skip_guide: false,
+            frame: None,
         }
     }
 }
@@ -179,6 +182,11 @@ fn path() -> Option<PathBuf> {
     }
     let base = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(base).join("crewcam").join("state.json"))
+}
+
+/// Folder of the saved state, for files kept next to it.
+pub fn dir() -> Option<PathBuf> {
+    path()?.parent().map(PathBuf::from)
 }
 
 /// Loads saved state, falling back to defaults if missing or unreadable.

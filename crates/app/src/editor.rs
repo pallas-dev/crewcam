@@ -3,6 +3,7 @@
 use crate::{
     assets::Icon,
     desktop::{self, Tray, TrayAction},
+    frame::{self, LoadedFrame},
     ingest::{FaceState, Ingest, IngestState, Stats},
     state::{self, FaceSize, Faces, Saved, Sharpen},
     text_input::{InputEvent, TextInput},
@@ -12,18 +13,22 @@ use crate::{
 use crewcam_decode::PreviewFrame;
 use crewcam_face::Rect as FaceRect;
 use crewcam_layout::{
-    Aspect, CANVAS, GAP_RANGE, LayoutKind, NoFace, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
+    Aspect, CANVAS, GAP_RANGE, LayoutKind, NameColor, NamePos, NameSide, NameSize, NoFace,
+    SLOT_SIZE_RANGE, SlotLayout, SlotShape,
     order::{self, DropAction, SortMode, Source},
 };
-use crewcam_output::{Faceless, Layout as OutputLayout, OutputState, Shape, Slot as OutputSlot};
+use crewcam_output::{
+    Faceless, LabelStyle, Layout as OutputLayout, OutputState, Shape, Slot as OutputSlot,
+};
 use crewcam_source_soop::{Broadcast, LookupError, SoopClient, parse_station};
 use gpui::{
-    Bounds, Context, Entity, Focusable, Pixels, Point, RenderImage, SharedString, Subscription,
-    Window, prelude::*,
+    Bounds, ClipboardItem, Context, Entity, Focusable, PathPromptOptions, Pixels, Point,
+    RenderImage, SharedString, Subscription, Window, prelude::*,
 };
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -146,6 +151,20 @@ pub struct Editor {
     pub updating: bool,
     /// Why the last update attempt failed.
     pub update_error: Option<String>,
+    /// The custom frame, once decoded.
+    pub frame: Option<LoadedFrame>,
+    /// Its file; kept while it is still loading at start-up.
+    frame_path: Option<PathBuf>,
+    /// Why the last PNG could not be used.
+    pub frame_error: Option<String>,
+    /// Installed font families, for the name font.
+    pub fonts: Vec<SharedString>,
+    /// Search among them.
+    pub font_input: Entity<TextInput>,
+    /// 「AI 생성 프롬프트」 open, its concept field, and whether it was just copied.
+    pub ai_prompt_open: bool,
+    pub concept_input: Entity<TextInput>,
+    pub ai_prompt_copied: bool,
     /// Native window handle, for hiding to the tray and back.
     hwnd: Option<isize>,
     tray: Option<Tray>,
@@ -196,6 +215,22 @@ impl Editor {
             })
         };
         let (size_input, gap_input) = (number(cx), number(cx));
+        let font_input = cx.new(|cx| {
+            let mut input = TextInput::new("설치된 폰트 이름으로 찾기", theme, cx);
+            input.leading = Some(Icon::Search);
+            input
+        });
+        let concept_input =
+            cx.new(|cx| TextInput::new("예: 벚꽃과 파스텔 핑크 리본, 귀여운 느낌", theme, cx));
+        let mut fonts: Vec<SharedString> = cx
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .filter(|f| !f.starts_with('@') && !f.starts_with('.'))
+            .map(SharedString::from)
+            .collect();
+        fonts.sort_by_key(|f| f.to_lowercase());
+        fonts.dedup();
 
         let subscriptions = vec![
             cx.subscribe(
@@ -203,6 +238,7 @@ impl Editor {
                 |this: &mut Self, _, event: &InputEvent, cx| match event {
                     InputEvent::Submit(text) => this.add_from_input(text.clone(), cx),
                     InputEvent::Cancel => this.close_add(cx),
+                    InputEvent::Changed => {}
                 },
             ),
             cx.subscribe(
@@ -210,6 +246,7 @@ impl Editor {
                 |this: &mut Self, _, event: &InputEvent, cx| match event {
                     InputEvent::Submit(text) => this.finish_rename(text.clone(), cx),
                     InputEvent::Cancel => this.cancel_rename(cx),
+                    InputEvent::Changed => {}
                 },
             ),
             cx.subscribe(
@@ -217,6 +254,7 @@ impl Editor {
                 |this: &mut Self, _, event: &InputEvent, cx| match event {
                     InputEvent::Submit(text) => this.type_size(text, cx),
                     InputEvent::Cancel => this.show_numbers(true, cx),
+                    InputEvent::Changed => {}
                 },
             ),
             cx.subscribe(
@@ -224,6 +262,7 @@ impl Editor {
                 |this: &mut Self, _, event: &InputEvent, cx| match event {
                     InputEvent::Submit(text) => this.type_gap(text, cx),
                     InputEvent::Cancel => this.show_numbers(true, cx),
+                    InputEvent::Changed => {}
                 },
             ),
             // Leaving a number field takes what was typed.
@@ -236,6 +275,21 @@ impl Editor {
                 this.type_gap(&text, cx)
             }),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
+            // Font matches and the prompt follow what is typed.
+            cx.subscribe(&font_input, |_: &mut Self, _, _: &InputEvent, cx| {
+                cx.notify()
+            }),
+            cx.subscribe(
+                &concept_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(_) => this.copy_ai_prompt(cx),
+                    InputEvent::Cancel => this.close_ai_prompt(cx),
+                    InputEvent::Changed => {
+                        this.ai_prompt_copied = false;
+                        cx.notify();
+                    }
+                },
+            ),
             // Unregister the Spout sender before the process goes away.
             cx.on_app_quit(|this: &mut Self, _| {
                 this.ingest.shutdown();
@@ -275,6 +329,14 @@ impl Editor {
             update: None,
             updating: false,
             update_error: None,
+            frame: None,
+            frame_path: saved.frame,
+            frame_error: None,
+            fonts,
+            font_input,
+            ai_prompt_open: false,
+            concept_input,
+            ai_prompt_copied: false,
             hwnd: None,
             tray: None,
             show_requests: None,
@@ -310,6 +372,7 @@ impl Editor {
         editor.start_preview_loop(cx);
         editor.check_soop(false, cx);
         editor.check_update(cx);
+        editor.load_saved_frame(cx);
         editor
     }
 
@@ -338,6 +401,7 @@ impl Editor {
             fixed: self.fixed.clone(),
             faces: self.faces.clone(),
             skip_guide: self.skip_guide,
+            frame: self.frame_path.clone(),
         };
         if let Err(e) = state::save(&saved) {
             eprintln!("crewcam: failed to save state: {e}");
@@ -422,6 +486,18 @@ impl Editor {
                 NoFace::Black => Faceless::Black,
             },
             sharpen: self.sharpen.amount(),
+            label: {
+                let (col, row) = self.layout.name_pos.grid();
+                LabelStyle {
+                    col,
+                    row,
+                    outside: self.layout.name_side == NameSide::Outside,
+                    color: self.layout.name_color.0,
+                    font: self.layout.name_font.clone(),
+                    scale: self.layout.name_size.scale(),
+                }
+            },
+            frame: self.frame.as_ref().map(|f| f.output.clone()),
         });
         output.set_enabled(self.spout);
     }
@@ -433,6 +509,162 @@ impl Editor {
 
     pub fn set_names(&mut self, on: bool, cx: &mut Context<Self>) {
         self.layout.names = on;
+        self.changed(cx);
+    }
+
+    pub fn set_name_pos(&mut self, pos: NamePos, cx: &mut Context<Self>) {
+        self.layout.name_pos = pos;
+        self.changed(cx);
+    }
+
+    pub fn set_name_side(&mut self, side: NameSide, cx: &mut Context<Self>) {
+        self.layout.name_side = side;
+        self.changed(cx);
+    }
+
+    pub fn set_name_size(&mut self, size: NameSize, cx: &mut Context<Self>) {
+        self.layout.name_size = size;
+        self.changed(cx);
+    }
+
+    pub fn set_name_color(&mut self, color: u32, cx: &mut Context<Self>) {
+        self.layout.name_color = NameColor(color);
+        self.changed(cx);
+    }
+
+    /// `None` for the default font.
+    pub fn set_name_font(&mut self, font: Option<String>, cx: &mut Context<Self>) {
+        self.layout.name_font = font;
+        self.changed(cx);
+    }
+
+    /// Installed font families whose name contains what is typed in the font
+    /// search, at most `limit`.
+    pub fn font_matches(&self, limit: usize, cx: &gpui::App) -> Vec<SharedString> {
+        let query = self.font_input.read(cx).text().trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.fonts
+            .iter()
+            .filter(|f| f.to_lowercase().contains(&query))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    // ---- AI frame prompt ------------------------------------------------------
+
+    pub fn open_ai_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_prompt_open = true;
+        self.ai_prompt_copied = false;
+        let focus = self.concept_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_ai_prompt(&mut self, cx: &mut Context<Self>) {
+        self.ai_prompt_open = false;
+        cx.notify();
+    }
+
+    /// The prompt for the concept typed in, for slots as they are now.
+    pub fn ai_prompt(&self, cx: &gpui::App) -> String {
+        let aspect = self.layout.aspect();
+        frame::prompt(
+            &self.concept_input.read(cx).text(),
+            (aspect.w as u32, aspect.h as u32),
+            self.layout.shape == SlotShape::Circle,
+        )
+    }
+
+    pub fn copy_ai_prompt(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.ai_prompt(cx)));
+        self.ai_prompt_copied = true;
+        cx.notify();
+    }
+
+    // ---- custom frame ----------------------------------------------------------
+
+    /// Decodes the frame kept from last time.
+    fn load_saved_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.frame_path.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { frame::load(&path) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(f) => this.set_frame(f, cx),
+                Err(e) => {
+                    // Gone or broken: start without it.
+                    eprintln!("crewcam: frame: {e}");
+                    this.frame_path = None;
+                    this.changed(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 「PNG 불러오기」: asks for a PNG and uses it as the frame.
+    pub fn pick_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = frame::dir() else {
+            self.frame_error = Some("저장 폴더를 찾지 못했어요".into());
+            cx.notify();
+            return;
+        };
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("프레임으로 쓰기".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(src) = paths.into_iter().next() else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { frame::import(&src, &dir) })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(f) => this.set_frame(f, cx),
+                Err(e) => {
+                    this.frame_error = Some(e);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_frame(&mut self, f: LoadedFrame, cx: &mut Context<Self>) {
+        self.frame_path = Some(f.path.clone());
+        self.frame_error = None;
+        if let Some(old) = self.frame.replace(f) {
+            cx.drop_image(old.image, None);
+        }
+        self.changed(cx);
+    }
+
+    /// 「없애기」: back to plain slots.
+    pub fn clear_frame(&mut self, cx: &mut Context<Self>) {
+        if let Some(old) = self.frame.take() {
+            cx.drop_image(old.image, None);
+        }
+        self.frame_path = None;
+        self.frame_error = None;
+        if let Some(dir) = frame::dir() {
+            frame::remove_all(&dir);
+        }
         self.changed(cx);
     }
 

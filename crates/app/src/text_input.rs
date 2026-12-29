@@ -63,6 +63,8 @@ pub enum InputEvent {
     Submit(String),
     /// Escape pressed.
     Cancel,
+    /// The text was edited (typed, deleted or composed).
+    Changed,
 }
 
 pub struct TextInput {
@@ -443,6 +445,7 @@ impl EntityInputHandler for TextInput {
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
         self.edited = true;
+        cx.emit(InputEvent::Changed);
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
@@ -468,6 +471,7 @@ impl EntityInputHandler for TextInput {
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
         self.edited = true;
+        cx.emit(InputEvent::Changed);
         self.marked_range =
             (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         let insertion_start_utf16 = self.offset_to_utf16(range.start);

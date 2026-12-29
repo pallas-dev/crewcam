@@ -1,9 +1,11 @@
 //! GPU compositor: draws each source's crop into its slot on a transparent
 //! BGRA canvas. Sources stay NV12 on the GPU; the pixel shader converts
 //! BT.709 limited-range YUV to RGB, enlarges crops with Catmull-Rom bicubic
-//! and box-filters shrunk ones so they stay smooth.
+//! and box-filters shrunk ones so they stay smooth. An optional frame picture
+//! is laid over each slot in the same pass, then names are blended on top.
 
-use crate::labels::{self, Labels};
+use crate::Frame;
+use crate::labels::{self, LabelStyle, Labels};
 use crewcam_decode::{GpuFrame, Nv12};
 use thiserror::Error;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
@@ -13,7 +15,7 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::core::PCSTR;
 
@@ -34,7 +36,7 @@ cbuffer Slot : register(b0) {
     float4 dst; // x0, y0, x1, y1 in clip space
     float4 src; // u0, v0, u1, v1
     float4 params; // x: 1 for a circle, yz: slot size in pixels, w: 1 for solid black
-    float4 extra; // x: sharpening, 0 (off) to 1
+    float4 extra; // x: sharpening, 0 (off) to 1; y: 1 to lay the frame over the slot
 };
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float2 local : TEXCOORD1; };
 VOut vs(uint id : SV_VertexID) {
@@ -48,6 +50,8 @@ VOut vs(uint id : SV_VertexID) {
 Texture2D<float> texY : register(t0);
 Texture2D<float2> texUV : register(t1);
 Texture2D<float4> texLabel : register(t2);
+// Premultiplied, with mipmaps so thin lines survive being shrunk.
+Texture2D<float4> texFrame : register(t3);
 SamplerState samp : register(s0);
 float3 to_rgb(float y, float2 c) {
     y = (y - 16.0 / 255.0) * (255.0 / 219.0);
@@ -156,10 +160,19 @@ float4 ps(VOut i) : SV_Target {
         // Anti-aliased circle inscribed in the slot.
         float2 p = (i.local - 0.5) * params.yz;
         alpha = saturate(min(params.y, params.z) * 0.5 - length(p) + 0.5);
-        clip(alpha - 0.001);
     }
+    if (params.w > 0.5) c = float3(0, 0, 0);
+    if (extra.y > 0.5) {
+        // The frame over the video, not cut to the circle: it may reach into
+        // the corners.
+        float4 f = texFrame.SampleGrad(samp, i.local, ddx(i.local), ddy(i.local));
+        float a = f.a + alpha * (1.0 - f.a);
+        c = (f.rgb + c * alpha * (1.0 - f.a)) / max(a, 1e-4);
+        alpha = a;
+    }
+    clip(alpha - 0.001);
     // Straight (not premultiplied) alpha, as OBS blends by default.
-    return float4(params.w > 0.5 ? float3(0, 0, 0) : c, alpha);
+    return float4(c, alpha);
 }
 float4 ps_label(VOut i) : SV_Target {
     float4 c = texLabel.Sample(samp, i.uv);
@@ -318,6 +331,53 @@ impl SourceTexture {
     }
 }
 
+/// Uploads `frame` premultiplied, so its mipmaps and filtering don't pick up
+/// the colour of see-through pixels, and fills in the mipmaps.
+fn upload_frame(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    frame: &Frame,
+) -> windows::core::Result<ID3D11ShaderResourceView> {
+    let (w, h) = (frame.width(), frame.height());
+    let premultiplied: Vec<u8> = frame
+        .rgba()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| {
+            let a = p[3] as u32;
+            let m = |c: u8| ((c as u32 * a + 127) / 255) as u8;
+            [m(p[0]), m(p[1]), m(p[2]), p[3]]
+        })
+        .collect();
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 0,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32,
+    };
+    unsafe {
+        let mut texture = None;
+        device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+        let texture = texture.ok_or_else(windows::core::Error::empty)?;
+        ctx.UpdateSubresource(&texture, 0, None, premultiplied.as_ptr().cast(), w * 4, 0);
+        let mut view = None;
+        device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+        let view = view.ok_or_else(windows::core::Error::empty)?;
+        ctx.GenerateMips(&view);
+        Ok(view)
+    }
+}
+
 /// One slot to draw.
 pub struct Draw {
     /// Destination in canvas pixels: x, y, w, h.
@@ -359,6 +419,8 @@ pub struct Compositor {
     blend: ID3D11BlendState,
     /// `None` when Direct2D/DirectWrite is unavailable: slots go without names.
     labels: Option<Labels>,
+    /// The frame last uploaded, as a texture.
+    frame: Option<(Frame, ID3D11ShaderResourceView)>,
     sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
     constants: ID3D11Buffer,
@@ -441,6 +503,7 @@ impl Compositor {
                 label_ps: label_ps.ok_or_else(missing)?,
                 blend: blend.ok_or_else(missing)?,
                 labels: Labels::new().ok(),
+                frame: None,
                 sampler: sampler.ok_or_else(missing)?,
                 raster: raster.ok_or_else(missing)?,
                 constants: constants.ok_or_else(missing)?,
@@ -489,14 +552,42 @@ impl Compositor {
         Ok(self.target.as_ref().expect("target"))
     }
 
-    /// Draws `draws` on a cleared, transparent `width`×`height` canvas and
-    /// returns the canvas texture.
+    /// `frame` as a texture, uploaded once.
+    fn frame_view(&mut self, frame: Option<&Frame>) -> Option<ID3D11ShaderResourceView> {
+        let Some(frame) = frame else {
+            self.frame = None;
+            return None;
+        };
+        if let Some((f, view)) = &self.frame
+            && f == frame
+        {
+            return Some(view.clone());
+        }
+        self.frame = None;
+        match upload_frame(&self.device, &self.ctx, frame) {
+            Ok(view) => {
+                self.frame = Some((frame.clone(), view.clone()));
+                Some(view)
+            }
+            Err(e) => {
+                eprintln!("crewcam: frame texture: {e}");
+                None
+            }
+        }
+    }
+
+    /// Draws `draws` on a cleared, transparent `width`×`height` canvas, with
+    /// `frame` over every slot and names in `style`, and returns the canvas
+    /// texture.
     pub fn render(
         &mut self,
         width: u32,
         height: u32,
         draws: &[Draw],
+        frame: Option<&Frame>,
+        style: &LabelStyle,
     ) -> Result<ID3D11Texture2D, CompositorError> {
+        let frame = self.frame_view(frame);
         let (texture, rtv) = {
             let t = self.target(width, height)?;
             (t.texture.clone(), t.rtv.clone())
@@ -523,6 +614,8 @@ impl Compositor {
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
+            ctx.PSSetShaderResources(3, Some(std::slice::from_ref(&frame)));
+            let framed = if frame.is_some() { 1.0 } else { 0.0 };
 
             let clip = |x: f32, y: f32, w: f32, h: f32| {
                 [
@@ -544,7 +637,7 @@ impl Compositor {
                         h,
                         if d.source.is_some() { 0.0 } else { 1.0 },
                     ],
-                    extra: [d.sharpen, 0.0, 0.0, 0.0],
+                    extra: [d.sharpen, framed, 0.0, 0.0],
                 };
                 if !self.set_constants(c) {
                     continue;
@@ -557,6 +650,7 @@ impl Compositor {
                 ctx.Draw(4, 0);
             }
             ctx.PSSetShaderResources(0, Some(&[None, None]));
+            ctx.PSSetShaderResources(3, Some(&[None]));
 
             // Names on top, blended over the video.
             if let Some(labels) = self.labels.as_mut() {
@@ -565,11 +659,15 @@ impl Compositor {
                     let Some(text) = d.label.as_deref().filter(|t| !t.trim().is_empty()) else {
                         continue;
                     };
-                    let size = labels::text_size(d.dst[3]);
-                    let (_, max_width) = labels::place(d.dst, d.circle, None);
-                    if let Some(l) = labels.get(&self.device, text, size, max_width) {
+                    let size = labels::text_size(d.dst[3]) * style.scale;
+                    let (_, max_width) = labels::place(d.dst, d.circle, style, None);
+                    if let Some(l) = labels.get(&self.device, text, style, size, max_width) {
                         let (lw, lh) = (l.width as f32, l.height as f32);
-                        let ([lx, ly], _) = labels::place(d.dst, d.circle, Some((lw, lh, l.pad)));
+                        let ([lx, ly], _) =
+                            labels::place(d.dst, d.circle, style, Some((lw, lh, l.pad)));
+                        // Names outside a slot at the canvas edge stay on the canvas.
+                        let lx = lx.min(fw - lw).max(0.0);
+                        let ly = ly.min(fh - lh).max(0.0);
                         placed.push((clip(lx, ly, lw, lh), l.view));
                     }
                 }
