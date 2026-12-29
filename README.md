@@ -107,9 +107,13 @@ crates/
 
 ## 라이선스
 
-crewcam은 [MIT](LICENSE-MIT) 또는 [Apache-2.0](LICENSE-APACHE) 중 골라 쓸 수 있습니다. 의존 크레이트와 모델의 라이선스 전문은 [packaging/THIRD-PARTY-NOTICES.md](packaging/THIRD-PARTY-NOTICES.md)에 있습니다(`cargo about`으로 생성).
+Copyright (c) 2026 pallas
+
+crewcam은 [GNU AGPL v3.0](LICENSE)(`AGPL-3.0-only`) 라이선스입니다. 누구나 쓰고 고치고 다시 배포할 수 있지만, 배포하거나 고친 것을 네트워크로 서비스할 때는 전체 소스 코드를 같은 라이선스로 공개해야 합니다. 어떤 보증도 없습니다. 버추얼 얼굴 모델이 AGPL-3.0인 Ultralytics YOLO로 학습된 것으로 보여 0.1.2부터 앱 전체를 이 라이선스로 맞췄습니다(0.1.1까지의 소스는 MIT 또는 Apache-2.0으로 공개했습니다).
+
+의존 크레이트와 모델의 라이선스 전문은 [packaging/THIRD-PARTY-NOTICES.md](packaging/THIRD-PARTY-NOTICES.md)에 있습니다(`cargo about`으로 생성).
 
 ## 함께 배포하는 서드파티 자료
 
 - `crates/face/models/face_detection_yunet_2023mar.onnx`: [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), Copyright (c) 2020 Shiqi Yu, MIT License (`crates/face/models/LICENSE-yunet`)
-- `crates/face/models/anime_face_detect_v1.4_n.onnx`: [deepghs/anime_face_detection](https://huggingface.co/deepghs/anime_face_detection) `face_detect_v1.4_n`, MIT License (`crates/face/models/LICENSE-anime-face`). Ultralytics YOLOv8로 학습된 것으로 보이며, Ultralytics 코드는 AGPL-3.0이므로 상업 배포 전에는 확인 필요
+- `crates/face/models/anime_face_detect_v1.4_n.onnx`: [deepghs/anime_face_detection](https://huggingface.co/deepghs/anime_face_detection) `face_detect_v1.4_n`, MIT License (`crates/face/models/LICENSE-anime-face`). Ultralytics YOLOv8로 학습된 것으로 보이며, Ultralytics는 그렇게 학습한 모델도 AGPL-3.0이라고 봄. [학습 데이터](https://huggingface.co/datasets/deepghs/anime_face_detection), [학습 코드](https://github.com/ultralytics/ultralytics)

@@ -12,4 +12,6 @@
 
 다른 방송인의 영상을 송출하는 도구입니다. **상대 방송인의 동의**를 받고, SOOP 이용약관과 초상권·저작권을 지켜서 사용하세요.
 
+crewcam은 [AGPL-3.0](https://github.com/pallas-dev/crewcam/blob/main/LICENSE) 라이선스입니다. 이 버전의 소스 코드는 아래 Assets의 「Source code」에 있습니다. (0.1.1까지는 MIT/Apache-2.0으로 배포했습니다.)
+
 `.sha256` 파일로 받은 파일이 맞는지 확인할 수 있습니다: `Get-FileHash <파일> -Algorithm SHA256`

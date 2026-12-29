@@ -4,9 +4,11 @@ published by deepghs under the MIT License (model card: "license: mit").
 The model card names no copyright holder; "deepghs" is used below.
 
 Note: the model appears to be trained with the Ultralytics YOLOv8 toolkit
-(single "face" class, "images" input). Ultralytics licenses its code under
-AGPL-3.0; whether that reaches weights trained with it is not settled. Check
-before shipping crewcam commercially.
+(single "face" class, "images" input). Ultralytics licenses its code,
+and by its own reading the models trained with it, under AGPL-3.0. crewcam is
+therefore distributed as a whole under AGPL-3.0 (see LICENSE at the root).
+Training data: https://huggingface.co/datasets/deepghs/anime_face_detection
+Training code: https://github.com/ultralytics/ultralytics
 
 MIT License
 

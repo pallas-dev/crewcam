@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "crewcam"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crewcam-decode",
  "crewcam-face",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "crewcam-decode"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crewcam-source-soop",
  "image",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "crewcam-face"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crewcam-decode",
  "crewcam-source-soop",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "crewcam-layout"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "crewcam-output"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "crewcam-decode",
  "crewcam-layout",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "crewcam-source-soop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde_json",
  "thiserror",

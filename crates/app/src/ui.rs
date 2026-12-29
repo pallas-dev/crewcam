@@ -764,6 +764,7 @@ impl Render for Editor {
                 d.child(self.rename_overlay(&t, cx))
             })
             .when(self.link_open, |d| d.child(self.link_overlay(&t, cx)))
+            .when(self.about_open, |d| d.child(self.about_overlay(&t, cx)))
             .when(self.update.is_some(), |d| {
                 d.child(self.update_overlay(&t, cx))
             })
@@ -1074,6 +1075,19 @@ impl Editor {
                 )
             })
             .child(div().flex().flex_col().gap_1().children(rows))
+            .child(div().flex_1())
+            .child(
+                div().flex().child(
+                    div()
+                        .id("about")
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(t.text_sub)))
+                        .text_size(size::tiny())
+                        .text_color(rgb(t.text_muted))
+                        .child(format!("crewcam {} · 라이선스", crate::update::CURRENT))
+                        .on_click(cx.listener(|this, _, _, cx| this.show_about(true, cx))),
+                ),
+            )
     }
 
     /// `dots`: device pixels per pixel.
@@ -2952,6 +2966,60 @@ impl Editor {
                             primary_button(t, "soop-site", Icon::Broadcast, "SOOP 홈페이지 열기")
                                 .on_click(cx.listener(|this, _, _, cx| this.open_soop_site(cx))),
                         ),
+                ),
+        )
+    }
+
+    /// The legal notices the AGPL asks a program with a window to show.
+    fn about_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        const SOURCE: &str = "https://github.com/pallas-dev/crewcam";
+        const LICENSE: &str = "https://github.com/pallas-dev/crewcam/blob/main/LICENSE";
+        const NOTICES: &str =
+            "https://github.com/pallas-dev/crewcam/blob/main/packaging/THIRD-PARTY-NOTICES.md";
+        let line = |s: &'static str| {
+            div()
+                .text_size(size::caption())
+                .text_color(rgb(t.text_sub))
+                .line_height(px(20.0))
+                .child(s)
+        };
+        let link = |id: &'static str, label: &'static str, url: &'static str| {
+            plain_button(t, id, label).on_click(move |_, _, cx| cx.open_url(url))
+        };
+        Self::dialog(
+            t,
+            460.0,
+            div()
+                .child(Self::dialog_title(
+                    t,
+                    Icon::FaceScan,
+                    "crewcam 정보",
+                    icon_button(t, "about-close", Icon::Close, "닫기")
+                        .on_click(cx.listener(|this, _, _, cx| this.show_about(false, cx))),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(caption(
+                            t,
+                            format!("버전 {} · Copyright © 2026 pallas", crate::update::CURRENT),
+                        ))
+                        .child(line(
+                            "crewcam은 GNU AGPL v3.0 라이선스의 자유 소프트웨어예요. 누구나 쓰고, 고치고, \
+                             다시 배포할 수 있어요. 배포할 때는 전체 소스 코드를 같은 라이선스로 공개해야 해요.",
+                        ))
+                        .child(line("어떤 보증도 없이 있는 그대로 제공돼요.")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(link("about-source", "소스 코드", SOURCE))
+                        .child(link("about-license", "라이선스 전문", LICENSE))
+                        .child(link("about-notices", "사용한 오픈소스", NOTICES)),
                 ),
         )
     }

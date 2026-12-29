@@ -62,11 +62,15 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+; What an older version installed under its old license.
+[InstallDelete]
+Type: files; Name: "{app}\LICENSE-MIT"
+Type: files; Name: "{app}\LICENSE-APACHE"
+
 [Files]
 Source: "{#Stage}\crewcam.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Stage}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#Stage}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

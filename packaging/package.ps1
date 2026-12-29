@@ -38,7 +38,7 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
 
 Copy-Item (Join-Path $TargetDir "release\crewcam.exe") $stage
-Copy-Item LICENSE-MIT, LICENSE-APACHE, packaging\THIRD-PARTY-NOTICES.md $stage
+Copy-Item LICENSE, packaging\THIRD-PARTY-NOTICES.md $stage
 # README.txt is UTF-8; add a BOM so Notepad on older Windows reads Korean.
 $text = [IO.File]::ReadAllText((Join-Path $root "packaging\README.txt"))
 [IO.File]::WriteAllText((Join-Path $root "$stage\README.txt"), $text.Replace("`r`n", "`n").Replace("`n", "`r`n"),

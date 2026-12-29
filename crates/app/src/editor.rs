@@ -191,6 +191,8 @@ pub struct Editor {
     pub rename_input: Entity<TextInput>,
     /// The 「연동하기」 dialog (how to receive the Spout2 output) is open.
     pub link_open: bool,
+    /// The license notice is open.
+    pub about_open: bool,
     /// It opened because start was pressed (offers not to show it again).
     pub link_on_start: bool,
     pub skip_guide: bool,
@@ -448,6 +450,7 @@ impl Editor {
             renaming: None,
             rename_input,
             link_open: false,
+            about_open: false,
             link_on_start: false,
             skip_guide: saved.skip_guide,
             close_prompt: false,
@@ -1515,6 +1518,11 @@ impl Editor {
 
     pub fn close_link(&mut self, cx: &mut Context<Self>) {
         self.link_open = false;
+        cx.notify();
+    }
+
+    pub fn show_about(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.about_open = on;
         cx.notify();
     }
 
