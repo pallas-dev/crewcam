@@ -6,23 +6,26 @@
 
 use crate::{
     assets::{Icon, LOGO, icon},
-    editor::{Editor, IngestView, SourceStatus},
+    color::Hsv,
+    editor::{ColorDrag, Editor, IngestView, SourceStatus, font_label},
     ingest::IngestState,
     state::{FaceSize, Faces, Sharpen},
     text_input::TextInput,
     theme::{Theme, ThemeMode, font, size},
 };
 use crewcam_layout::{
-    Aspect, CANVAS, LayoutKind, NamePos, NameSide, NameSize, NoFace, SlotLayout, SlotShape,
-    compute,
+    Aspect, CANVAS, LayoutKind, NamePos, NameSide, NoFace, Rect, Side, SlotLayout, SlotShape,
+    Split,
     order::{self, DropAction, SortMode},
 };
 use crewcam_output::OutputState;
 use gpui::{
     AnyView, Context, Div, ElementId, Entity, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, SharedString, Stateful, Window, canvas,
-    div, img, prelude::*, px, rgb, rgba, transparent_black,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, SharedString, Stateful,
+    Window, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb,
+    rgba, transparent_black, uniform_list,
 };
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc};
 
 /// Payload while dragging a row in the source list (reorders).
 #[derive(Clone)]
@@ -194,8 +197,8 @@ fn segment(
     }
 }
 
-/// Name colours on offer: white and black first, then a few that read on video.
-const NAME_COLORS: [(u32, &str); 8] = [
+/// Name colours on offer; anything else comes from the picker.
+const NAME_COLORS: [(u32, &str); 7] = [
     (0xFFFFFF, "흰색"),
     (0x000000, "검은색"),
     (0xFFD43B, "노랑"),
@@ -203,27 +206,6 @@ const NAME_COLORS: [(u32, &str); 8] = [
     (0xFF5C5C, "빨강"),
     (0x5CC8FF, "하늘"),
     (0x4BE0B0, "민트"),
-    (0xB59CFF, "보라"),
-];
-
-/// Korean fonts offered by name when installed: family, label.
-const KNOWN_FONTS: [(&str, &str); 16] = [
-    ("Pretendard", "프리텐다드"),
-    ("Malgun Gothic", "맑은 고딕"),
-    ("Noto Sans KR", "본고딕"),
-    ("NanumGothic", "나눔고딕"),
-    ("NanumSquare", "나눔스퀘어"),
-    ("NanumSquareRound", "나눔스퀘어라운드"),
-    ("NanumBarunGothic", "나눔바른고딕"),
-    ("NanumMyeongjo", "나눔명조"),
-    ("Black Han Sans", "검은고딕"),
-    ("Jua", "주아"),
-    ("Do Hyeon", "도현"),
-    ("Gmarket Sans", "지마켓 산스"),
-    ("Gulim", "굴림"),
-    ("Dotum", "돋움"),
-    ("Batang", "바탕"),
-    ("Gungsuh", "궁서"),
 ];
 
 fn pos_label(pos: NamePos) -> &'static str {
@@ -255,60 +237,103 @@ fn align<E: Styled>(e: E, col: u8, row: u8) -> E {
     }
 }
 
-/// A slot's name in the preview, placed as the output places it (see
-/// `crewcam_output::labels::place`); `slot` in canvas pixels, `scale` to preview.
+/// A slot's name in the preview, aligned in `area` as the output does it
+/// (`area` in canvas pixels from the enclosing element, `scale` to preview).
 fn name_tag(
     layout: &SlotLayout,
-    circle: bool,
-    slot: [f32; 4],
+    area: Rect,
+    (col, row): (u8, u8),
     scale: f32,
-    name: impl Into<SharedString>,
+    name: SharedString,
 ) -> Div {
-    let [x, y, w, h] = slot;
-    let (col, row) = layout.name_pos.grid();
-    let outside = layout.name_side == NameSide::Outside && (col, row) != (1, 1);
-    let [ix, iy, iw, ih] = crewcam_output::label_box(slot, circle);
-    let gap = crewcam_output::label_gap(h) * scale;
     let color = layout.name_color.0;
-    let light = crewcam_output::luma(color) > 0.45;
-    let text = crewcam_output::text_size(h) * layout.name_size.scale() * scale;
-    let pill = div()
-        .max_w(px(if outside { w } else { iw } * scale))
-        .px(px(3.0))
-        .rounded(px(4.0))
-        .bg(rgba(if light { 0x00000066 } else { 0xFFFFFF80 }))
-        .text_color(rgb(color))
-        .text_size(px(text.max(10.0)))
+    // The outline, as copies of the text around it.
+    let shade = if crewcam_output::luma(color) > 0.45 {
+        0x00000066
+    } else {
+        0xFFFFFF80
+    };
+    let o = (layout.name_px * scale * 0.06).max(0.5);
+    let outline = [(o, 0.0), (-o, 0.0), (0.0, o), (0.0, -o)].map(|(x, y)| {
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .size_full()
+            .truncate()
+            .text_color(rgba(shade))
+            .child(name.clone())
+    });
+    let text = div()
+        .relative()
+        .max_w_full()
+        .text_size(px((layout.name_px * scale).max(6.0)))
+        .line_height(relative(1.3))
         .font_weight(FontWeight::BOLD)
         .when_some(layout.name_font.clone(), |d, f| d.font_family(f))
-        .truncate()
-        .child(name.into());
-    let area = div().absolute().flex();
-    let area = if !outside {
-        align(
-            area.left(px((ix - x) * scale))
-                .top(px((iy - y) * scale))
-                .w(px(iw * scale))
-                .h(px(ih * scale)),
-            col,
-            row,
-        )
-    } else if row == 1 {
-        let a = area.top_0().bottom_0().items_center();
-        if col == 0 {
-            a.right(px(w * scale + gap)).justify_end()
-        } else {
-            a.left(px(w * scale + gap))
-        }
-    } else {
-        let a = align(area.left_0().w(px(w * scale)), col, 1);
-        if row == 0 {
-            a.bottom(px(h * scale + gap))
-        } else {
-            a.top(px(h * scale + gap))
-        }
+        .children(outline)
+        .child(
+            div()
+                .relative()
+                .truncate()
+                .text_color(rgb(color))
+                .child(name),
+        );
+    align(
+        div()
+            .absolute()
+            .left(px(area.x * scale))
+            .top(px(area.y * scale))
+            .w(px(area.w * scale))
+            .h(px(area.h * scale))
+            .flex(),
+        col,
+        row,
+    )
+    .child(text)
+}
+
+/// `image` stretched over `w`×`h`, its two parts separately if it is `split`,
+/// as the output lays a frame over a slot.
+fn laid_over(image: Arc<RenderImage>, split: Option<Split>, (w, h): (f32, f32)) -> Vec<Div> {
+    let parts = match split {
+        None => vec![((0.0, 1.0), (0.0, 1.0))],
+        Some(s) => vec![((0.0, s.from), (0.0, s.to)), ((s.from, 1.0), (s.to, 1.0))],
     };
-    area.child(pill)
+    let vertical = split.is_none_or(|s| s.vertical);
+    let len = if vertical { h } else { w };
+    parts
+        .into_iter()
+        .filter(|((a, b), _)| b > a)
+        .map(|((from, until), (start, end))| {
+            // Show this part's stretch of the picture through a window.
+            let full = (end - start) / (until - from) * len;
+            let picture = img(image.clone()).absolute().object_fit(ObjectFit::Fill);
+            let window = div().absolute().overflow_hidden();
+            if vertical {
+                window
+                    .left_0()
+                    .w(px(w))
+                    .top(px(start * len))
+                    .h(px((end - start) * len))
+                    .child(picture.left_0().w(px(w)).top(px(-from * full)).h(px(full)))
+            } else {
+                window
+                    .top_0()
+                    .h(px(h))
+                    .left(px(start * len))
+                    .w(px((end - start) * len))
+                    .child(picture.top_0().h(px(h)).left(px(-from * full)).w(px(full)))
+            }
+        })
+        .collect()
+}
+
+/// Remembers in `bounds` where the enclosing element was drawn.
+fn track(bounds: Rc<Cell<gpui::Bounds<Pixels>>>) -> impl IntoElement {
+    canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+        .absolute()
+        .size_full()
 }
 
 /// Height of every button, chip, segmented control and number field.
@@ -665,7 +690,17 @@ const CENTER_CHROME_H: f32 =
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme(window);
-        for input in [&self.input, &self.font_input, &self.concept_input] {
+        for input in [
+            &self.input,
+            &self.rename_input,
+            &self.concept_input,
+            &self.font_input,
+            &self.size_input,
+            &self.gap_input,
+            &self.name_px_input,
+            &self.name_gap_input,
+            &self.hex_input,
+        ] {
             input.update(cx, |input, _| input.theme = t);
         }
 
@@ -692,6 +727,20 @@ impl Render for Editor {
                     .child(self.inspector(&t, cx)),
             )
             .relative()
+            // A drag in the colour picker goes on outside it.
+            .when(self.color_drag.is_some(), |d| {
+                d.on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                    if e.dragging() {
+                        this.color_move(e.position, cx)
+                    } else {
+                        this.color_up(cx)
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.color_up(cx)),
+                )
+            })
             .when(self.picker.is_some(), |d| {
                 d.child(self.picker_overlay(
                     &t,
@@ -1027,115 +1076,145 @@ impl Editor {
 
         let display = order::sorted(&self.sources, self.sort);
         let air = order::on_air(&display);
-        let rects = compute(layout, air.len());
+        let names: Vec<&str> = air.iter().map(|s| s.name.as_str()).collect();
+        let placed = self.placement(&names);
 
-        let slots = air.iter().zip(rects).enumerate().map(|(i, (s, r))| {
-            // No face in view: the output leaves the slot out or blacks it out.
-            let faceless = self.faceless(&s.id);
-            let blacked = faceless && layout.no_face == NoFace::Black;
-            let left_out = faceless && !blacked;
-            let selected = self.selected.as_deref() == Some(s.id.as_str());
-            let drag = SlotDrag {
-                id: s.id.clone(),
-                name: s.name.clone().into(),
-            };
-            let (pick_id, drop_id) = (s.id.clone(), s.id.clone());
-            let accent = t.accent;
-            div()
-                .id(("slot", i))
-                .absolute()
-                .left(px(r.x * scale))
-                .top(px(r.y * scale))
-                .w(px(r.w * scale))
-                .h(px(r.h * scale))
-                .overflow_hidden()
-                .when(circle, |d| d.rounded_full())
-                .bg(rgb(t.slot))
-                .map(|d| {
-                    if selected {
-                        d.border_2().border_color(rgb(t.accent))
-                    } else {
-                        d.border_1().border_color(rgba(slot_edge))
-                    }
-                })
-                .cursor_grab()
-                .drag_over::<SlotDrag>(move |st, _, _, _| st.border_2().border_color(rgb(accent)))
-                .on_drag(drag, move |d: &SlotDrag, pos, _, cx| {
-                    ghost(d.name.clone(), pos, theme, cx)
-                })
-                .on_drop(cx.listener(move |this, d: &SlotDrag, _, cx| {
-                    this.drop_source(&d.id, &drop_id, DropAction::Swap, cx)
-                }))
-                .when(blacked, |d| d.bg(rgb(0x000000)))
-                .when(left_out, |d| {
-                    d.bg(transparent_black())
-                        .border_dashed()
-                        .border_color(rgb(t.text_faint))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.select(&pick_id, cx)))
-                .map(|d| match self.previews.get(&s.id).filter(|_| !faceless) {
-                    // Latest decoded frame, cropped to fill the slot.
-                    Some(p) => d.child(
-                        img(p.image.clone())
-                            .absolute()
-                            .size_full()
-                            .when(circle, |i| i.rounded_full())
-                            .object_fit(ObjectFit::Cover),
-                    ),
-                    // Left out of the output, or black, until a face shows up.
-                    None if faceless => d.child(
-                        div()
-                            .absolute()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_center()
-                            .text_size(size::tiny())
-                            .text_color(rgb(t.text_muted))
-                            .child(if blacked {
-                                "얼굴 없음\n검은 화면"
-                            } else {
-                                "얼굴 없음\n송출 안 함"
-                            }),
-                    ),
-                    // Head-and-shoulders placeholder until video frames arrive.
-                    None => d.child(
-                        div()
-                            .absolute()
-                            .size_full()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_end()
-                            // Keep the shoulders inside a round slot.
-                            .when(circle, |d| d.pb(px(r.h * scale * 0.12)))
-                            .child(
-                                div()
-                                    .size(px(r.h * scale * 0.3))
-                                    .rounded_full()
-                                    .bg(rgb(t.silhouette)),
-                            )
-                            .child(
-                                div()
-                                    .mt_1()
-                                    .w(px(r.w * scale * 0.62))
-                                    .h(px(r.h * scale * 0.3))
-                                    .rounded_t_full()
-                                    .bg(rgb(t.silhouette)),
-                            ),
-                    ),
-                })
-        });
+        let slots = air
+            .iter()
+            .zip(&placed.slots)
+            .enumerate()
+            .map(|(i, (s, p))| {
+                // Under the edge of a name plate, as in the output, so that no
+                // line shows between the two.
+                let under = if placed.split.is_some() {
+                    2.0 / scale
+                } else {
+                    0.0
+                };
+                let mut r = p.video;
+                if p.name.y > p.video.bottom() {
+                    r.h += under;
+                } else if p.name.x > p.video.right() {
+                    r.w += under;
+                } else if p.name.bottom() < p.video.y {
+                    (r.y, r.h) = (r.y - under, r.h + under);
+                } else if p.name.right() < p.video.x {
+                    (r.x, r.w) = (r.x - under, r.w + under);
+                }
+                // No face in view: the output leaves the slot out or blacks it out.
+                let faceless = self.faceless(&s.id);
+                let blacked = faceless && layout.no_face == NoFace::Black;
+                let left_out = faceless && !blacked;
+                let selected = self.selected.as_deref() == Some(s.id.as_str());
+                let drag = SlotDrag {
+                    id: s.id.clone(),
+                    name: s.name.clone().into(),
+                };
+                let (pick_id, drop_id) = (s.id.clone(), s.id.clone());
+                let accent = t.accent;
+                div()
+                    .id(("slot", i))
+                    .absolute()
+                    .left(px(r.x * scale))
+                    .top(px(r.y * scale))
+                    .w(px(r.w * scale))
+                    .h(px(r.h * scale))
+                    .overflow_hidden()
+                    .when(circle, |d| d.rounded_full())
+                    .bg(rgb(t.slot))
+                    .map(|d| {
+                        if selected {
+                            d.border_2().border_color(rgb(t.accent))
+                        } else {
+                            d.border_1().border_color(rgba(slot_edge))
+                        }
+                    })
+                    .cursor_grab()
+                    .drag_over::<SlotDrag>(move |st, _, _, _| {
+                        st.border_2().border_color(rgb(accent))
+                    })
+                    .on_drag(drag, move |d: &SlotDrag, pos, _, cx| {
+                        ghost(d.name.clone(), pos, theme, cx)
+                    })
+                    .on_drop(cx.listener(move |this, d: &SlotDrag, _, cx| {
+                        this.drop_source(&d.id, &drop_id, DropAction::Swap, cx)
+                    }))
+                    .when(blacked, |d| d.bg(rgb(0x000000)))
+                    .when(left_out, |d| {
+                        d.bg(transparent_black())
+                            .border_dashed()
+                            .border_color(rgb(t.text_faint))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(&pick_id, cx)))
+                    .map(|d| match self.previews.get(&s.id).filter(|_| !faceless) {
+                        // Latest decoded frame, cropped to fill the slot.
+                        Some(p) => d.child(
+                            img(p.image.clone())
+                                .absolute()
+                                .size_full()
+                                .when(circle, |i| i.rounded_full())
+                                .object_fit(ObjectFit::Cover),
+                        ),
+                        // Left out of the output, or black, until a face shows up.
+                        None if faceless => d.child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_center()
+                                .text_size(size::tiny())
+                                .text_color(rgb(t.text_muted))
+                                .child(if blacked {
+                                    "얼굴 없음\n검은 화면"
+                                } else {
+                                    "얼굴 없음\n송출 안 함"
+                                }),
+                        ),
+                        // Head-and-shoulders placeholder until video frames arrive.
+                        None => d.child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_end()
+                                // Keep the shoulders inside a round slot.
+                                .when(circle, |d| d.pb(px(r.h * scale * 0.12)))
+                                .child(
+                                    div()
+                                        .size(px(r.h * scale * 0.3))
+                                        .rounded_full()
+                                        .bg(rgb(t.silhouette)),
+                                )
+                                .child(
+                                    div()
+                                        .mt_1()
+                                        .w(px(r.w * scale * 0.62))
+                                        .h(px(r.h * scale * 0.3))
+                                        .rounded_t_full()
+                                        .bg(rgb(t.silhouette)),
+                                ),
+                        ),
+                    })
+            });
 
-        // Over the slots, unclipped, as the output lays them: the frame (it may
-        // reach into a circle's corners), then the name. The number stays on top.
-        let frame = self.frame.as_ref().map(|f| f.image.clone());
+        // Over the slots, unclipped, as the output lays them: the canvas where
+        // the video would show outside the border, the frame (it may reach into
+        // a circle's corners), then the name. The number stays on top.
+        let frame: Vec<Arc<RenderImage>> = self
+            .frame
+            .iter()
+            .flat_map(|f| f.cover(t.is_dark).into_iter().chain([f.image.clone()]))
+            .collect();
         let decor = air
             .iter()
-            .zip(compute(layout, air.len()))
+            .zip(&placed.slots)
             .enumerate()
-            .map(|(i, (s, r))| {
+            .map(|(i, (s, p))| {
+                let r = p.frame;
                 let faceless = self.faceless(&s.id);
                 let left_out = faceless && layout.no_face != NoFace::Black;
                 let selected = self.selected.as_deref() == Some(s.id.as_str());
@@ -1145,29 +1224,33 @@ impl Editor {
                     .top(px(r.y * scale))
                     .w(px(r.w * scale))
                     .h(px(r.h * scale))
-                    .when_some(frame.clone().filter(|_| !left_out), |d, image| {
-                        d.child(
-                            img(image)
-                                .absolute()
-                                .size_full()
-                                .object_fit(ObjectFit::Fill),
+                    .when(!left_out, |d| {
+                        let size = (r.w * scale, r.h * scale);
+                        d.children(
+                            frame
+                                .iter()
+                                .flat_map(|i| laid_over(i.clone(), placed.split, size)),
                         )
                     })
-                    // The name where the output draws it (see `crewcam_output::labels`).
                     .when(layout.names && !left_out, |d| {
+                        let area = Rect {
+                            x: p.name.x - r.x,
+                            y: p.name.y - r.y,
+                            ..p.name
+                        };
                         d.child(name_tag(
                             layout,
-                            circle,
-                            [r.x, r.y, r.w, r.h],
+                            area,
+                            placed.align,
                             scale,
-                            s.name.clone(),
+                            s.name.clone().into(),
                         ))
                     })
                     .child(
                         div()
                             .absolute()
-                            .left(px(4.0))
-                            .top(px(4.0))
+                            .left(px((p.video.x - r.x) * scale + 4.0))
+                            .top(px((p.video.y - r.y) * scale + 4.0))
                             .h(px(18.0))
                             .min_w(px(18.0))
                             .px(px(5.0))
@@ -1499,79 +1582,55 @@ impl Editor {
         let side_hint = if middle {
             "가운데는 늘 슬롯 안쪽이에요"
         } else if layout.name_side == NameSide::Outside {
-            "슬롯 위·아래·옆에 붙어요. 슬롯 간격이나 여백이 좁으면 겹칠 수 있어요."
+            "영상 바깥에 이름 칸이 생기고, 그만큼 영상과 옆 슬롯이 밀려나요"
         } else {
-            "슬롯 안, 고른 자리에 나와요"
+            "영상 위, 고른 자리에 나와요"
         };
 
-        let swatches =
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1p5()
-                .children(
-                    NAME_COLORS
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (color, label))| {
-                            let on = layout.name_color.0 == color;
-                            div()
-                                .id(("name-color", i))
-                                .size(px(24.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(rgb(color))
-                                .map(|d| {
-                                    if on {
-                                        d.border_2().border_color(rgb(t.accent))
-                                    } else {
-                                        d.border_1().border_color(rgb(t.border))
-                                    }
-                                })
-                                .tooltip(tip(label))
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_name_color(color, cx)
-                                    }),
-                                )
-                        }),
-                );
-
-        // Fonts: the default, well-known Korean ones that are installed, the
-        // one in use, and whatever matches the search.
-        let current = layout.name_font.clone();
-        let mut fonts: Vec<(Option<SharedString>, SharedString)> = vec![(None, "기본".into())];
-        for (family, label) in KNOWN_FONTS {
-            // Windows may list a font under its Korean name.
-            if self.fonts.iter().any(|f| f == family || f == label) {
-                fonts.push((Some(family.into()), label.into()));
+        let ring = |d: Stateful<Div>, on: bool| {
+            if on {
+                d.border_2().border_color(rgb(t.accent))
+            } else {
+                d.border_1().border_color(rgb(t.border))
             }
-        }
-        if let Some(f) = &current
-            && !fonts
-                .iter()
-                .any(|(fam, _)| fam.as_deref() == Some(f.as_str()))
-        {
-            fonts.push((Some(f.clone().into()), f.clone().into()));
-        }
-        let matches = self.font_matches(12, cx);
-        let chips = |list: Vec<(Option<SharedString>, SharedString)>, base: usize| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1p5()
-                .children(list.into_iter().enumerate().map(|(i, (family, label))| {
-                    let on = family.as_deref() == current.as_deref();
-                    let pick = family.as_ref().map(|f| f.to_string());
-                    chip(t, ("name-font", base + i), label, on)
-                        .when_some(family, |d, f| d.font_family(f))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.set_name_font(pick.clone(), cx)),
-                        )
-                }))
         };
-        let found = matches.len();
-        let searching = !self.font_input.read(cx).text().trim().is_empty();
+        let color = layout.name_color.0;
+        let custom = !NAME_COLORS.iter().any(|(c, _)| *c == color);
+        let swatch = |id: usize| {
+            div()
+                .id(("name-color", id))
+                .size(px(26.0))
+                .flex_none()
+                .rounded_full()
+                .cursor_pointer()
+        };
+        // The last one is whatever was picked by hand, or a plus.
+        let own = swatch(NAME_COLORS.len())
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(if custom { color } else { t.fill }))
+            .child(icon(
+                Icon::Plus,
+                px(14.0),
+                match custom {
+                    true if crewcam_output::luma(color) > 0.45 => 0x191F28,
+                    true => 0xFFFFFF,
+                    false => t.text_sub,
+                },
+            ))
+            .tooltip(tip("직접 고르기"))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_color(cx)));
+        let swatches = div()
+            .flex()
+            .justify_between()
+            .children(NAME_COLORS.into_iter().enumerate().map(|(i, (c, label))| {
+                ring(swatch(i), color == c)
+                    .bg(rgb(c))
+                    .tooltip(tip(label))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_name_color(c, cx)))
+            }))
+            .child(ring(own, custom || self.color_open));
 
         div()
             .flex()
@@ -1591,36 +1650,284 @@ impl Editor {
                     ),
                 ),
             )
-            .child(section("글자 크기").child(segmented(t).children(
-                NameSize::ALL.into_iter().map(|size| {
-                    segment(
-                        t,
-                        ("name-size", size as usize),
-                        None,
-                        size.label(),
-                        layout.name_size == size,
-                    )
-                    .flex_1()
-                    .px_0()
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_name_size(size, cx)))
-                }),
+            .child(section("테두리와의 거리").child(self.stepper(
+                t,
+                "name-gap",
+                self.name_gap_input.clone(),
+                2.0,
+                Self::nudge_name_gap,
+                cx,
             )))
-            .child(section("글자 색").child(swatches))
+            .child(section("글자 크기").child(self.stepper(
+                t,
+                "name-px",
+                self.name_px_input.clone(),
+                2.0,
+                Self::nudge_name_px,
+                cx,
+            )))
             .child(
-                section("폰트")
-                    .child(chips(fonts, 0))
-                    .child(self.font_input.clone())
-                    .when(searching, |d| {
-                        d.child(if found == 0 {
-                            hint(t, "맞는 폰트가 없어요")
-                        } else {
-                            chips(
-                                matches.into_iter().map(|f| (Some(f.clone()), f)).collect(),
-                                100,
-                            )
-                        })
-                    }),
+                section("글자 색")
+                    .child(swatches)
+                    .when(self.color_open, |d| d.child(self.color_picker(t, cx))),
             )
+            .child(section("폰트").child(self.font_picker(t, cx)))
+    }
+
+    /// Saturation and value in a square, hue in a bar, and the colour as hex.
+    fn color_picker(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let Hsv { h, s, v } = self.hsv;
+        let pure = |h: f32| rgb(Hsv { h, s: 1.0, v: 1.0 }.to_rgb());
+        let handle = |x: f32, y: f32, fill: gpui::Rgba| {
+            div()
+                .absolute()
+                .left(relative(x))
+                .top(relative(y))
+                .size(px(16.0))
+                .ml(px(-8.0))
+                .mt(px(-8.0))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(0xFFFFFF))
+                .bg(fill)
+                .shadow_md()
+        };
+        let square = div()
+            .id("color-square")
+            .relative()
+            .mt_1()
+            .h(px(130.0))
+            .rounded(px(8.0))
+            .bg(pure(h))
+            .cursor_crosshair()
+            // White from the left, then black from below, over the pure hue.
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .rounded(px(8.0))
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(rgb(0xFFFFFF), 0.0),
+                        linear_color_stop(rgba(0xFFFFFF00), 1.0),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .rounded(px(8.0))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(rgba(0x00000000), 0.0),
+                        linear_color_stop(rgb(0x000000), 1.0),
+                    )),
+            )
+            .child(track(self.square_bounds.clone()))
+            .child(handle(s, 1.0 - v, rgb(self.hsv.to_rgb())))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    this.color_down(ColorDrag::Square, e.position, cx)
+                }),
+            );
+        let hue = div()
+            .id("color-hue")
+            .relative()
+            .h(px(14.0))
+            .flex()
+            .cursor_pointer()
+            .children((0..6).map(|i| {
+                let at = i as f32 / 6.0;
+                div()
+                    .flex_1()
+                    .when(i == 0, |d| d.rounded_l(px(7.0)))
+                    .when(i == 5, |d| d.rounded_r(px(7.0)))
+                    .bg(linear_gradient(
+                        90.0,
+                        linear_color_stop(pure(at), 0.0),
+                        linear_color_stop(pure(at + 1.0 / 6.0), 1.0),
+                    ))
+            }))
+            .child(track(self.hue_bounds.clone()))
+            .child(handle(h, 0.5, pure(h)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    this.color_down(ColorDrag::Hue, e.position, cx)
+                }),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(square)
+            .child(hue)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(CONTROL_H))
+                            .flex_none()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .bg(rgb(self.layout.name_color.0)),
+                    )
+                    .child(div().w(px(96.0)).child(self.hex_input.clone()))
+                    .child(hint(t, "색 코드로도 넣을 수 있어요")),
+            )
+    }
+
+    /// The font in use; pressed, a search and the list of installed ones.
+    fn font_picker(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        const ROW: f32 = 34.0;
+        let label = |font: Option<&str>| match font {
+            Some(f) => SharedString::from(font_label(f)),
+            None => "기본".into(),
+        };
+        // Names are in the app's own font (some fonts have no letters); a
+        // sample next to them shows the look.
+        let sample = |font: Option<&str>, color: u32| {
+            div()
+                .flex_none()
+                .text_color(rgb(color))
+                .when_some(font.map(str::to_string), |d, f| d.font_family(f))
+                .child("가나 Aa")
+        };
+        let current = self.layout.name_font.clone();
+        let hover = t.fill_hover;
+        let field = div()
+            .id("font-field")
+            .h(px(CONTROL_H))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap_2()
+            .rounded(px(8.0))
+            .bg(rgb(t.fill))
+            .hover(move |s| s.bg(rgb(hover)))
+            .cursor_pointer()
+            .text_size(size::caption())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(label(current.as_deref())),
+            )
+            .child(sample(current.as_deref(), t.text_muted))
+            .child(icon(Icon::ChevronDown, px(16.0), t.text_sub))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_fonts(window, cx)));
+        if !self.font_open {
+            return div().child(field);
+        }
+
+        let fonts = Rc::new(self.listed_fonts(cx));
+        let count = fonts.len();
+        let theme = *t;
+        let rows = uniform_list(
+            "font-list",
+            count,
+            cx.processor(move |_, range: Range<usize>, _, cx| {
+                let t = &theme;
+                range
+                    .map(|i| {
+                        let font = fonts[i].clone();
+                        let on = font.as_deref() == current.as_deref();
+                        let hover = t.fill_hover;
+                        div()
+                            .id(("font", i))
+                            .h(px(ROW))
+                            .w_full()
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .text_size(size::caption())
+                            .map(|d| {
+                                if on {
+                                    d.bg(rgb(t.accent_weak))
+                                        .text_color(rgb(t.accent_weak_text))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                } else {
+                                    d.hover(move |s| s.bg(rgb(hover)))
+                                }
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(label(font.as_deref())),
+                            )
+                            .child(sample(font.as_deref(), t.text_sub))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.pick_font(font.clone(), cx)),
+                            )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .h(px(ROW * (count as f32).clamp(1.0, 7.0)));
+        div().flex().flex_col().gap_1p5().child(field).child(
+            div()
+                .p(px(6.0))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgb(t.border))
+                .bg(rgb(t.elevated))
+                .child(self.font_input.clone())
+                .map(|d| {
+                    if count == 0 {
+                        d.child(div().p_2().child(hint(t, "맞는 폰트가 없어요")))
+                    } else {
+                        d.child(rows)
+                    }
+                }),
+        )
+    }
+
+    /// What to know about the frame in use, given where names go.
+    fn frame_note(&self) -> &'static str {
+        let Some(f) = &self.frame else {
+            return "가운데가 투명한 PNG를 슬롯마다 크기에 맞춰 씌워요. 테두리 바깥은 알아서 투명하게 지워요.";
+        };
+        let edges = f.output.edges();
+        let plate = [Side::Bottom, Side::Top, Side::Left, Side::Right]
+            .into_iter()
+            .find(|&s| edges.has_plate(s));
+        match (self.layout.name_strip(), plate) {
+            (Some(s), Some(_)) if edges.has_plate(s) => {
+                "프레임의 이름 칸에 이름이 들어가요. 칸 크기는 글자 크기와 거리에 맞춰져요."
+            }
+            (_, Some(Side::Bottom)) => {
+                "아래에 이름 칸이 있는 프레임이에요. 이름을 아래쪽·바깥쪽으로 하면 칸에 들어가요."
+            }
+            (_, Some(Side::Top)) => {
+                "위에 이름 칸이 있는 프레임이에요. 이름을 위쪽·바깥쪽으로 하면 칸에 들어가요."
+            }
+            (_, Some(_)) => {
+                "옆에 이름 칸이 있는 프레임이에요. 이름을 그쪽 옆·바깥쪽으로 하면 칸에 들어가요."
+            }
+            (Some(_), None) if self.layout.shape == SlotShape::Circle => {
+                "이름 칸이 없는 원형 프레임이라 영상만 감싸요. 이름까지 감싸려면 「AI 생성 프롬프트」로 새로 만들어 보세요."
+            }
+            (Some(_), None) => {
+                "테두리가 이름까지 감싸요. 이름 뒤에 배경까지 깔려면 「AI 생성 프롬프트」로 이름 칸이 있는 프레임을 만들어 보세요."
+            }
+            (None, None) => {
+                "슬롯 크기에 맞춰 씌우고, 테두리 바깥으로 나온 방송 화면은 투명하게 지워요."
+            }
+        }
     }
 
     /// 「프레임」: a PNG laid over every slot.
@@ -1671,7 +1978,10 @@ impl Editor {
                                         .truncate()
                                         .child(f.name()),
                                 )
-                                .child(caption(t, format!("{}×{}", f.width, f.height))),
+                                .child(
+                                    caption(t, format!("{}×{}", f.width, f.height))
+                                        .whitespace_nowrap(),
+                                ),
                         )
                         .child(
                             plain_button(t, "frame-change", "바꾸기")
@@ -1693,10 +2003,7 @@ impl Editor {
                 .text_size(size::caption())
                 .text_color(rgb(t.warn))
                 .child("가운데가 투명하지 않아서 얼굴이 가려질 수 있어요. 가운데가 비어 있는 PNG를 써 주세요."),
-            _ => hint(
-                t,
-                "가운데가 투명한 PNG를 슬롯마다 크기에 맞춰 씌워요. 슬롯과 같은 비율로 만들면 늘어나지 않아요.",
-            ),
+            _ => hint(t, self.frame_note()),
         };
         div()
             .flex()
@@ -1711,11 +2018,6 @@ impl Editor {
     fn ai_prompt_overlay(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let prompt = self.ai_prompt(cx);
         let empty = self.concept_input.read(cx).text().trim().is_empty();
-        let aspect = self.layout.aspect();
-        let shape = match self.layout.shape {
-            SlotShape::Rect => "사각형",
-            SlotShape::Circle => "원형",
-        };
         Self::dialog(
             t,
             580.0,
@@ -1732,10 +2034,7 @@ impl Editor {
                         .text_size(size::caption())
                         .text_color(rgb(t.text_sub))
                         .line_height(px(20.0))
-                        .child(format!(
-                            "컨셉만 적으면 ChatGPT 같은 이미지 AI에 붙여 넣을 영어 프롬프트가 완성돼요. 지금 슬롯 모양({}:{} {shape})은 자동으로 들어가요.",
-                            aspect.w, aspect.h
-                        )),
+                        .child("컨셉만 적으면 ChatGPT 같은 이미지 AI에 붙여 넣을 영어 프롬프트가 완성돼요. 슬롯 모양·비율, 이름 위치, 글자 크기·색, 거리는 지금 설정대로 들어가고 바꾸면 따라 바뀌어요."),
                 )
                 .child(
                     div()

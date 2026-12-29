@@ -2,11 +2,13 @@
 //! BGRA canvas. Sources stay NV12 on the GPU; the pixel shader converts
 //! BT.709 limited-range YUV to RGB, enlarges crops with Catmull-Rom bicubic
 //! and box-filters shrunk ones so they stay smooth. An optional frame picture
-//! is laid over each slot in the same pass, then names are blended on top.
+//! is laid over each slot (and the strip for its name) in the same pass,
+//! hiding the video outside its border, then names are blended on top.
 
-use crate::Frame;
-use crate::labels::{self, LabelStyle, Labels};
+use crate::labels::{self, Labels};
+use crate::{Frame, Layout, Mask};
 use crewcam_decode::{GpuFrame, Nv12};
+use crewcam_layout::Rect;
 use thiserror::Error;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::{
@@ -14,8 +16,8 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::core::PCSTR;
 
@@ -35,8 +37,10 @@ const SHADER: &str = r#"
 cbuffer Slot : register(b0) {
     float4 dst; // x0, y0, x1, y1 in clip space
     float4 src; // u0, v0, u1, v1
-    float4 params; // x: 1 for a circle, yz: slot size in pixels, w: 1 for solid black
-    float4 extra; // x: sharpening, 0 (off) to 1; y: 1 to lay the frame over the slot
+    float4 params; // x: 1 for a circle, yz: video size in pixels, w: 1 for solid black
+    float4 extra; // x: sharpening, 0 (off) to 1; y: 1 to lay the frame over; z: 1 to mask by it
+    float4 video; // x0, y0, x1, y1 of the video within dst, 0 to 1
+    float4 cut; // x: 0 none, 1 across the width, 2 the height; y: in the picture, z: in dst
 };
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float2 local : TEXCOORD1; };
 VOut vs(uint id : SV_VertexID) {
@@ -52,6 +56,8 @@ Texture2D<float2> texUV : register(t1);
 Texture2D<float4> texLabel : register(t2);
 // Premultiplied, with mipmaps so thin lines survive being shrunk.
 Texture2D<float4> texFrame : register(t3);
+// Where the video may show under the frame.
+Texture2D<float> texMask : register(t4);
 SamplerState samp : register(s0);
 float3 to_rgb(float y, float2 c) {
     y = (y - 16.0 / 255.0) * (255.0 / 219.0);
@@ -155,17 +161,35 @@ float4 ps(VOut i) : SV_Target {
         y = saturate((y + k * (l + r + u + d)) / (1.0 + 4.0 * k));
     }
     float3 c = to_rgb(y, chroma);
+    // Position within the video, 0 to 1.
+    float2 v = (i.local - video.xy) / (video.zw - video.xy);
     float alpha = 1.0;
     if (params.x > 0.5) {
-        // Anti-aliased circle inscribed in the slot.
-        float2 p = (i.local - 0.5) * params.yz;
+        // Anti-aliased circle inscribed in the video.
+        float2 p = (v - 0.5) * params.yz;
         alpha = saturate(min(params.y, params.z) * 0.5 - length(p) + 0.5);
+    } else if (cut.x < 0.5) {
+        // Nothing in the strip for the name. (With a name plate the video
+        // runs on under its edge, so no gap shows; the mask ends it there.)
+        alpha = all(v >= 0.0) && all(v <= 1.0) ? 1.0 : 0.0;
     }
     if (params.w > 0.5) c = float3(0, 0, 0);
     if (extra.y > 0.5) {
+        // The parts on either side of the cut are stretched separately.
+        float2 t = i.local, scale = 1.0;
+        if (cut.x > 0.5) {
+            float2 pick = cut.x < 1.5 ? float2(1, 0) : float2(0, 1);
+            float at = dot(t, pick);
+            float before = cut.y / cut.z, after = (1.0 - cut.y) / (1.0 - cut.z);
+            float to = at < cut.z ? at * before : cut.y + (at - cut.z) * after;
+            t = lerp(t, to, pick);
+            scale = lerp(1.0, at < cut.z ? before : after, pick);
+        }
+        float2 tx = ddx(i.local) * scale, ty = ddy(i.local) * scale;
+        if (extra.z > 0.5) alpha *= texMask.SampleGrad(samp, t, tx, ty);
         // The frame over the video, not cut to the circle: it may reach into
         // the corners.
-        float4 f = texFrame.SampleGrad(samp, i.local, ddx(i.local), ddy(i.local));
+        float4 f = texFrame.SampleGrad(samp, t, tx, ty);
         float a = f.a + alpha * (1.0 - f.a);
         c = (f.rgb + c * alpha * (1.0 - f.a)) / max(a, 1e-4);
         alpha = a;
@@ -332,13 +356,12 @@ impl SourceTexture {
 }
 
 /// Uploads `frame` premultiplied, so its mipmaps and filtering don't pick up
-/// the colour of see-through pixels, and fills in the mipmaps.
+/// the colour of see-through pixels.
 fn upload_frame(
     device: &ID3D11Device,
     ctx: &ID3D11DeviceContext,
     frame: &Frame,
 ) -> windows::core::Result<ID3D11ShaderResourceView> {
-    let (w, h) = (frame.width(), frame.height());
     let premultiplied: Vec<u8> = frame
         .rgba()
         .as_chunks::<4>()
@@ -350,12 +373,42 @@ fn upload_frame(
             [m(p[0]), m(p[1]), m(p[2]), p[3]]
         })
         .collect();
+    let size = (frame.width(), frame.height());
+    upload(
+        device,
+        ctx,
+        size,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        4,
+        &premultiplied,
+    )
+}
+
+fn upload_mask(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    mask: &Mask,
+) -> windows::core::Result<ID3D11ShaderResourceView> {
+    let size = (mask.width, mask.height);
+    upload(device, ctx, size, DXGI_FORMAT_R8_UNORM, 1, &mask.data)
+}
+
+/// A texture of `data` (`bytes` per pixel) with its mipmaps filled in.
+fn upload(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    (w, h): (u32, u32),
+    format: DXGI_FORMAT,
+    bytes: u32,
+    data: &[u8],
+) -> windows::core::Result<ID3D11ShaderResourceView> {
+    debug_assert_eq!(data.len(), (w * h * bytes) as usize);
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
         MipLevels: 0,
         ArraySize: 1,
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -369,7 +422,7 @@ fn upload_frame(
         let mut texture = None;
         device.CreateTexture2D(&desc, None, Some(&mut texture))?;
         let texture = texture.ok_or_else(windows::core::Error::empty)?;
-        ctx.UpdateSubresource(&texture, 0, None, premultiplied.as_ptr().cast(), w * 4, 0);
+        ctx.UpdateSubresource(&texture, 0, None, data.as_ptr().cast(), w * bytes, 0);
         let mut view = None;
         device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
         let view = view.ok_or_else(windows::core::Error::empty)?;
@@ -380,11 +433,14 @@ fn upload_frame(
 
 /// One slot to draw.
 pub struct Draw {
-    /// Destination in canvas pixels: x, y, w, h.
-    pub dst: [f32; 4],
+    /// Canvas pixels: the video, what the frame covers (at least the video),
+    /// and where the name is aligned.
+    pub video: Rect,
+    pub frame: Rect,
+    pub name: Rect,
     /// Source crop, normalized: x, y, w, h.
     pub crop: [f32; 4],
-    /// Cut the slot to the circle inscribed in it.
+    /// Cut the video to the circle inscribed in it.
     pub circle: bool,
     /// Name shown on the slot.
     pub label: Option<String>,
@@ -400,6 +456,15 @@ struct SlotConstants {
     src: [f32; 4],
     params: [f32; 4],
     extra: [f32; 4],
+    video: [f32; 4],
+    cut: [f32; 4],
+}
+
+/// A frame as textures: the picture, and its mask if it has one.
+#[derive(Clone)]
+struct FrameViews {
+    picture: ID3D11ShaderResourceView,
+    mask: Option<ID3D11ShaderResourceView>,
 }
 
 struct Target {
@@ -419,8 +484,8 @@ pub struct Compositor {
     blend: ID3D11BlendState,
     /// `None` when Direct2D/DirectWrite is unavailable: slots go without names.
     labels: Option<Labels>,
-    /// The frame last uploaded, as a texture.
-    frame: Option<(Frame, ID3D11ShaderResourceView)>,
+    /// The frame last uploaded.
+    frame: Option<(Frame, FrameViews)>,
     sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
     constants: ID3D11Buffer,
@@ -552,22 +617,29 @@ impl Compositor {
         Ok(self.target.as_ref().expect("target"))
     }
 
-    /// `frame` as a texture, uploaded once.
-    fn frame_view(&mut self, frame: Option<&Frame>) -> Option<ID3D11ShaderResourceView> {
+    /// `frame` as textures, uploaded once.
+    fn frame_views(&mut self, frame: Option<&Frame>) -> Option<FrameViews> {
         let Some(frame) = frame else {
             self.frame = None;
             return None;
         };
-        if let Some((f, view)) = &self.frame
+        if let Some((f, views)) = &self.frame
             && f == frame
         {
-            return Some(view.clone());
+            return Some(views.clone());
         }
         self.frame = None;
-        match upload_frame(&self.device, &self.ctx, frame) {
-            Ok(view) => {
-                self.frame = Some((frame.clone(), view.clone()));
-                Some(view)
+        let mask = |m| upload_mask(&self.device, &self.ctx, m);
+        let views = upload_frame(&self.device, &self.ctx, frame).and_then(|picture| {
+            Ok(FrameViews {
+                picture,
+                mask: frame.mask().map(mask).transpose()?,
+            })
+        });
+        match views {
+            Ok(views) => {
+                self.frame = Some((frame.clone(), views.clone()));
+                Some(views)
             }
             Err(e) => {
                 eprintln!("crewcam: frame texture: {e}");
@@ -577,17 +649,20 @@ impl Compositor {
     }
 
     /// Draws `draws` on a cleared, transparent `width`×`height` canvas, with
-    /// `frame` over every slot and names in `style`, and returns the canvas
-    /// texture.
+    /// `layout`'s frame over every slot and names in its style, and returns
+    /// the canvas texture.
     pub fn render(
         &mut self,
         width: u32,
         height: u32,
         draws: &[Draw],
-        frame: Option<&Frame>,
-        style: &LabelStyle,
+        layout: &Layout,
     ) -> Result<ID3D11Texture2D, CompositorError> {
-        let frame = self.frame_view(frame);
+        let frame = self.frame_views(layout.frame.as_ref());
+        let (picture, mask) = match frame {
+            Some(f) => (Some(f.picture), f.mask),
+            None => (None, None),
+        };
         let (texture, rtv) = {
             let t = self.target(width, height)?;
             (t.texture.clone(), t.rtv.clone())
@@ -614,8 +689,13 @@ impl Compositor {
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            ctx.PSSetShaderResources(3, Some(std::slice::from_ref(&frame)));
-            let framed = if frame.is_some() { 1.0 } else { 0.0 };
+            let framed = if picture.is_some() { 1.0 } else { 0.0 };
+            let masked = if mask.is_some() { 1.0 } else { 0.0 };
+            ctx.PSSetShaderResources(3, Some(&[picture, mask]));
+            let cut = match layout.split.filter(|_| framed > 0.0) {
+                Some(s) => [if s.vertical { 2.0 } else { 1.0 }, s.from, s.to, 0.0],
+                None => [0.0; 4],
+            };
 
             let clip = |x: f32, y: f32, w: f32, h: f32| {
                 [
@@ -626,18 +706,30 @@ impl Compositor {
                 ]
             };
             for d in draws {
-                let [x, y, w, h] = d.dst;
+                // Without a frame there is nothing to draw beyond the video.
+                let to = if framed > 0.0 { d.frame } else { d.video };
+                let video = [
+                    (d.video.x - to.x) / to.w,
+                    (d.video.y - to.y) / to.h,
+                    (d.video.right() - to.x) / to.w,
+                    (d.video.bottom() - to.y) / to.h,
+                ];
                 let [cx, cy, cw, ch] = d.crop;
+                // The crop fills the video; carry it on to the edges of `to`.
+                let (sx, sy) = (cw / (video[2] - video[0]), ch / (video[3] - video[1]));
+                let (u, v) = (cx - video[0] * sx, cy - video[1] * sy);
                 let c = SlotConstants {
-                    dst: clip(x, y, w, h),
-                    src: [cx, cy, cx + cw, cy + ch],
+                    dst: clip(to.x, to.y, to.w, to.h),
+                    src: [u, v, u + sx, v + sy],
                     params: [
                         if d.circle { 1.0 } else { 0.0 },
-                        w,
-                        h,
+                        d.video.w,
+                        d.video.h,
                         if d.source.is_some() { 0.0 } else { 1.0 },
                     ],
-                    extra: [d.sharpen, framed, 0.0, 0.0],
+                    extra: [d.sharpen, framed, masked, 0.0],
+                    video,
+                    cut,
                 };
                 if !self.set_constants(c) {
                     continue;
@@ -650,7 +742,7 @@ impl Compositor {
                 ctx.Draw(4, 0);
             }
             ctx.PSSetShaderResources(0, Some(&[None, None]));
-            ctx.PSSetShaderResources(3, Some(&[None]));
+            ctx.PSSetShaderResources(3, Some(&[None, None]));
 
             // Names on top, blended over the video.
             if let Some(labels) = self.labels.as_mut() {
@@ -659,13 +751,10 @@ impl Compositor {
                     let Some(text) = d.label.as_deref().filter(|t| !t.trim().is_empty()) else {
                         continue;
                     };
-                    let size = labels::text_size(d.dst[3]) * style.scale;
-                    let (_, max_width) = labels::place(d.dst, d.circle, style, None);
-                    if let Some(l) = labels.get(&self.device, text, style, size, max_width) {
+                    if let Some(l) = labels.get(&self.device, text, &layout.label, d.name.w) {
                         let (lw, lh) = (l.width as f32, l.height as f32);
-                        let ([lx, ly], _) =
-                            labels::place(d.dst, d.circle, style, Some((lw, lh, l.pad)));
-                        // Names outside a slot at the canvas edge stay on the canvas.
+                        let [lx, ly] = labels::place(d.name, layout.align, (lw, lh, l.pad));
+                        // Names at the canvas edge stay on the canvas.
                         let lx = lx.min(fw - lw).max(0.0);
                         let ly = ly.min(fh - lh).max(0.0);
                         placed.push((clip(lx, ly, lw, lh), l.view));
@@ -680,6 +769,8 @@ impl Compositor {
                         src: [0.0, 0.0, 1.0, 1.0],
                         params: [0.0; 4],
                         extra: [0.0; 4],
+                        video: [0.0; 4],
+                        cut: [0.0; 4],
                     };
                     if self.set_constants(c) {
                         ctx.PSSetShaderResources(2, Some(&[Some(view)]));

@@ -12,13 +12,16 @@
 //!   receivers see a steady 60 fps whatever the sources do.
 
 pub mod compositor;
+mod frame;
 mod labels;
 pub mod spout;
 
-pub use labels::{LabelStyle, gap as label_gap, inner_box as label_box, luma, text_size};
+pub use frame::{Frame, Mask};
+pub use labels::{LabelStyle, luma};
 
 use compositor::{Compositor, Draw, SourceTexture};
 use crewcam_decode::{GpuDevice, GpuFrame, Nv12};
+use crewcam_layout::{Rect, Split};
 use spout::SpoutSender;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,11 +51,11 @@ const CLOCK_RELAX: f64 = 0.002;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Slot {
     pub source: String,
-    /// Canvas pixels.
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
+    /// Canvas pixels: the video, what the frame covers (at least the video),
+    /// and where the name is aligned.
+    pub video: Rect,
+    pub frame: Rect,
+    pub name: Rect,
     /// Name drawn on the slot, if any.
     pub label: Option<String>,
 }
@@ -76,54 +79,6 @@ pub enum Faceless {
     Black,
 }
 
-/// A picture laid over every slot, stretched to fit it: typically a border
-/// with a see-through middle. Cheap to clone; equal only to its own clones.
-#[derive(Clone)]
-pub struct Frame(Arc<FrameData>);
-
-struct FrameData {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-}
-
-impl Frame {
-    /// `rgba`: `width`Ã`height` pixels, straight (not premultiplied) alpha.
-    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
-        (width > 0 && height > 0 && rgba.len() == width as usize * height as usize * 4).then(|| {
-            Self(Arc::new(FrameData {
-                width,
-                height,
-                rgba,
-            }))
-        })
-    }
-
-    pub fn width(&self) -> u32 {
-        self.0.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.0.height
-    }
-
-    pub fn rgba(&self) -> &[u8] {
-        &self.0.rgba
-    }
-}
-
-impl PartialEq for Frame {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl std::fmt::Debug for Frame {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Frame({}x{})", self.0.width, self.0.height)
-    }
-}
-
 /// The canvas: everything outside the slots is transparent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
@@ -134,10 +89,14 @@ pub struct Layout {
     pub faceless: Faceless,
     /// Contrast-adaptive sharpening of the video, 0 (off) to 1.
     pub sharpen: f32,
-    /// How names look and where they go.
+    /// How names look.
     pub label: LabelStyle,
+    /// Column and row (0 start, 1 middle, 2 end) of names in [`Slot::name`].
+    pub align: (u8, u8),
     /// Drawn over each slot, under its name.
     pub frame: Option<Frame>,
+    /// Fits the frame's name plate to the slots.
+    pub split: Option<Split>,
 }
 
 impl Default for Layout {
@@ -150,7 +109,9 @@ impl Default for Layout {
             faceless: Faceless::Hide,
             sharpen: 0.0,
             label: LabelStyle::default(),
+            align: (0, 2),
             frame: None,
+            split: None,
         }
     }
 }
@@ -543,11 +504,13 @@ fn render_loop(inner: Arc<Inner>) {
                         _ => return None,
                     };
                     if let Some(t) = &source {
-                        let dst = [slot.x, slot.y, slot.w, slot.h];
-                        zoom.insert(slot.source.clone(), slot_zoom(dst, crop, t.height));
+                        let z = slot_zoom(slot.video.h, crop, t.height);
+                        zoom.insert(slot.source.clone(), z);
                     }
                     Some(Draw {
-                        dst: [slot.x, slot.y, slot.w, slot.h],
+                        video: slot.video,
+                        frame: slot.frame,
+                        name: slot.name,
                         crop,
                         circle,
                         label: slot.label.clone(),
@@ -562,7 +525,7 @@ fn render_loop(inner: Arc<Inner>) {
             let (Some(c), Some(s)) = (compositor.as_mut(), sender.as_mut()) else {
                 continue;
             };
-            match c.render(size.0, size.1, &draws, layout.frame.as_ref(), &layout.label) {
+            match c.render(size.0, size.1, &draws, &layout) {
                 Ok(canvas) => {
                     if s.send(inner.gpu.context(), &canvas) {
                         sent += 1;
@@ -600,10 +563,9 @@ fn render_loop(inner: Arc<Inner>) {
     }
 }
 
-/// Output pixels per source pixel for a slot of `dst` (canvas x, y, w, h)
-/// showing `crop` (normalized) of a frame `frame_h` pixels tall.
-fn slot_zoom(dst: [f32; 4], crop: [f32; 4], frame_h: u32) -> f32 {
-    dst[3] / (crop[3] * frame_h as f32).max(1.0)
+/// Output pixels per source pixel for a slot `slot_h` pixels tall showing `crop` (normalized) of a frame `frame_h` pixels tall.
+fn slot_zoom(slot_h: f32, crop: [f32; 4], frame_h: u32) -> f32 {
+    slot_h / (crop[3] * frame_h as f32).max(1.0)
 }
 
 #[cfg(test)]
@@ -613,7 +575,7 @@ mod tests {
     #[test]
     fn zoom_compares_slot_and_source_pixels() {
         // A 470 px slot showing a fifth of a 1080p frame (216 px) is ~2.2x.
-        let z = slot_zoom([0.0, 0.0, 470.0, 470.0], [0.4, 0.4, 0.2, 0.2], 1080);
+        let z = slot_zoom(470.0, [0.4, 0.4, 0.2, 0.2], 1080);
         assert!((z - 470.0 / 216.0).abs() < 1e-4);
     }
 

@@ -35,6 +35,7 @@ icons! {
     Alert => "alert",
     Broadcast => "broadcast",
     Check => "check",
+    ChevronDown => "chevron-down",
     Close => "close",
     Eye => "eye",
     EyeOff => "eye-off",

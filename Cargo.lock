@@ -843,6 +843,7 @@ name = "crewcam-output"
 version = "0.1.1"
 dependencies = [
  "crewcam-decode",
+ "crewcam-layout",
  "image",
  "thiserror",
  "windows 0.62.2",

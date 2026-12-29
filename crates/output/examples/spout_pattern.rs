@@ -1,19 +1,20 @@
 //! Sends a test pattern through the real compositor + Spout sender.
 //!
 //! ```text
-//! cargo run -p crewcam-output --example spout_pattern -- [seconds] [rect|circle] [black]|circle]
+//! cargo run -p crewcam-output --example spout_pattern -- [seconds] [rect|circle] [black]
 //! ```
 //!
 //! `SPOUT_NAME` overrides the sender name, so it can run next to the app.
 //! `FRAME` names a PNG laid over every slot; `LABEL` set to any of `center`,
-//! `outside`, `black` and `big` (e.g. `center,black`) and `FONT` (a family name)
-//! change where and how names are drawn.
+//! `top`, `left`, `right`, `outside`, `black` and `big` (e.g. `center,black`) and
+//! `FONT` (a family name) change where and how names are drawn.
 //!
-//! Two slots show a 4-colour NV12 frame (red, green, blue, white quadrants);
+//! Two slots, placed as the app would, show a 4-colour NV12 frame (red, green, blue, white quadrants);
 //! the second slot crops only its top-left (red) quarter. With `black`, the
 //! second slot has no face: it is filled black (the app's 「검은 화면」).
 
 use crewcam_decode::{GpuDevice, Nv12};
+use crewcam_layout::{Around, NamePos, NameSide, SlotLayout, SlotShape, arrange, name_width};
 use crewcam_output::{
     Faceless, Frame, LabelStyle, Layout, Output, OutputState, SENDER_NAME, Shape, Slot,
 };
@@ -75,48 +76,68 @@ fn main() {
         let (w, h) = png.dimensions();
         Frame::new(w, h, png.into_raw()).expect("frame")
     });
+    let circle = std::env::args().nth(2).as_deref() == Some("circle");
+    let has = |word| label.contains(word);
+    let place = SlotLayout {
+        auto_size: false,
+        slot_size: 400.0,
+        shape: if circle {
+            SlotShape::Circle
+        } else {
+            SlotShape::Rect
+        },
+        name_pos: match () {
+            _ if has("left") => NamePos::Left,
+            _ if has("right") => NamePos::Right,
+            _ if has("top") => NamePos::Top,
+            _ if has("center") => NamePos::Bottom,
+            _ => NamePos::BottomLeft,
+        },
+        name_side: if has("outside") {
+            NameSide::Outside
+        } else {
+            NameSide::Inside
+        },
+        name_px: if has("big") { 48.0 } else { 24.0 },
+        ..SlotLayout::default()
+    };
+    let names = ["김민교.", "아주아주 긴 방송인 이름 테스트"];
+    let around = Around {
+        name_width: names
+            .iter()
+            .map(|n| name_width(n, place.name_px))
+            .fold(0.0, f32::max),
+        frame: overlay.as_ref().map(Frame::edges),
+    };
+    let placed = arrange(&place, names.len(), &around);
+    println!("{:?} {placed:?}", around.frame);
     output.set_layout(Layout {
         width: 1920,
         height: 1080,
-        slots: vec![
-            Slot {
-                source: "a".into(),
-                x: 100.0,
-                y: 100.0,
-                w: 640.0,
-                h: 360.0,
-                label: Some("김민교.".into()),
-            },
-            Slot {
-                source: "b".into(),
-                x: 900.0,
-                y: 600.0,
-                w: 300.0,
-                h: 300.0,
-                label: Some("아주아주 긴 방송인 이름 테스트".into()),
-            },
-        ],
+        slots: ["a", "b"]
+            .iter()
+            .zip(names)
+            .zip(&placed.slots)
+            .map(|((source, name), s)| Slot {
+                source: source.to_string(),
+                video: s.video,
+                frame: s.frame,
+                name: s.name,
+                label: Some(name.into()),
+            })
+            .collect(),
         // `circle` as the argument after seconds cuts slots round.
-        shape: if std::env::args().nth(2).as_deref() == Some("circle") {
-            Shape::Circle
-        } else {
-            Shape::Rect
-        },
+        shape: if circle { Shape::Circle } else { Shape::Rect },
         faceless: Faceless::Black,
         sharpen: 0.3,
         label: LabelStyle {
-            col: if label.contains("center") { 1 } else { 0 },
-            row: 2,
-            outside: label.contains("outside"),
-            color: if label.contains("black") {
-                0x000000
-            } else {
-                0xFFFFFF
-            },
+            color: if has("black") { 0x000000 } else { 0xFFFFFF },
             font: std::env::var("FONT").ok(),
-            scale: if label.contains("big") { 1.65 } else { 1.0 },
+            size: place.name_px,
         },
+        align: placed.align,
         frame: overlay,
+        split: placed.split,
     });
     output.set_enabled(true);
     let black = std::env::args().nth(3).as_deref() == Some("black");

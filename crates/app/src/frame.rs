@@ -1,8 +1,11 @@
-//! The custom frame: a PNG laid over every slot, stretched to fit it.
+//! The custom frame: a PNG laid over every slot, stretched to fit it, and the
+//! prompt that has an image AI draw one.
 //!
 //! The picked file is copied next to the saved state (`frames\`), so the
 //! frame stays when the original is moved or deleted.
 
+use crate::theme::Theme;
+use crewcam_layout::{Around, FrameEdges, Side, SlotLayout, SlotShape, arrange};
 use gpui::RenderImage;
 use std::{
     fs,
@@ -21,6 +24,9 @@ pub struct LoadedFrame {
     pub output: crewcam_output::Frame,
     /// The same picture for the preview (BGRA, as GPUI wants).
     pub image: Arc<RenderImage>,
+    /// The canvas colour (light, dark) where the video must not show outside
+    /// the border; laid between the two in the preview.
+    pub covers: Option<[Arc<RenderImage>; 2]>,
     pub width: u32,
     pub height: u32,
     /// The middle is see-through, so faces show (see [`clear_middle`]).
@@ -28,6 +34,15 @@ pub struct LoadedFrame {
 }
 
 impl LoadedFrame {
+    pub fn cover(&self, dark: bool) -> Option<Arc<RenderImage>> {
+        self.covers.as_ref().map(|c| c[dark as usize].clone())
+    }
+
+    /// Everything drawn, to free it.
+    pub fn images(self) -> impl Iterator<Item = Arc<RenderImage>> {
+        std::iter::once(self.image).chain(self.covers.into_iter().flatten())
+    }
+
     /// File name to show.
     pub fn name(&self) -> String {
         self.path
@@ -112,61 +127,190 @@ fn decode(bytes: &[u8], path: PathBuf) -> Result<LoadedFrame, String> {
     }
     let (width, height) = rgba.dimensions();
     let clear = clear_middle(rgba.as_raw(), width, height);
-    let mut bgra = rgba.clone();
-    for p in bgra.pixels_mut() {
-        p.0.swap(0, 2);
-    }
     let output = crewcam_output::Frame::new(width, height, rgba.into_raw())
         .ok_or("그림 크기가 잘못됐어요")?;
+    // GPUI wants BGRA; the output has cut the empty margins off by now.
+    let picture = |w, h, bgra| {
+        let buffer = image::RgbaImage::from_raw(w, h, bgra).ok_or("그림 크기가 잘못됐어요")?;
+        Ok::<_, String>(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+    };
+    let mut bgra = output.rgba().to_vec();
+    for p in bgra.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    let image = picture(output.width(), output.height(), bgra)?;
+    let covers = match output.mask() {
+        None => None,
+        Some(m) => {
+            let cover = |theme: Theme| {
+                let [_, r, g, b] = theme.canvas.to_be_bytes();
+                let bgra = m.data.iter().flat_map(|&v| [b, g, r, 255 - v]).collect();
+                picture(m.width, m.height, bgra)
+            };
+            Some([cover(Theme::LIGHT)?, cover(Theme::DARK)?])
+        }
+    };
     Ok(LoadedFrame {
         path,
         output,
-        image: Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])),
+        image,
+        covers,
         width,
         height,
         clear,
     })
 }
 
-/// The rules every frame prompt carries, whatever the concept.
+/// Border thickness the prompt asks for, as a share of the canvas.
+const BORDER: f32 = 0.05;
+
+/// The rules every frame prompt carries, whatever the concept and settings.
 pub const GUIDE_LINES: [&str; 6] = [
     "Output a PNG with a real transparent background (alpha channel), not a checkerboard pattern and not a white or black fill.",
-    "It is a border only: the whole center stays fully transparent so the face-cam video shows through.",
-    "Keep the border inside the outer 10-15% of each side; small accents may reach a little further into the corners.",
-    "The design fills the canvas edge to edge, seen straight on: no perspective, no mockup, no background scene.",
-    "No text, letters, logos, watermarks, people or faces.",
+    "One closed, unbroken border, about 4-6% of the canvas thick; ornaments grow inward from it and may reach about 15% into the corners. Nothing sticks out past the border's outer line.",
+    "The video window is completely empty and transparent: no tint, no pattern, no sparkles floating in it.",
+    "Seen straight on, flat: no perspective, no mockup, no background scene, no shadow or glow outside the border.",
+    "No text, letters, numbers, logos, watermarks, people or faces anywhere.",
     "Crisp, clean edges that still read when the frame is shown small (about 300 px).",
 ];
 
-/// An English prompt for an image AI (ChatGPT and the like) that draws a
-/// frame for slots of `aspect` (w, h), round ones if `circle`, in the style
-/// of `concept` (any language).
-pub fn prompt(concept: &str, aspect: (u32, u32), circle: bool) -> String {
-    let (w, h) = aspect;
-    let ratio = if w == h {
-        format!("{w}:{h} (square)")
-    } else {
-        format!("{w}:{h}")
+/// An English prompt for an image AI (ChatGPT and the like) that draws a frame
+/// in the style of `concept` (any language) for slots as `layout` has them:
+/// their proportions with `count` broadcasts on air, shape, and where the
+/// names (the widest `name_width`) go and how big they are.
+pub fn prompt(concept: &str, layout: &SlotLayout, count: usize, name_width: f32) -> String {
+    let side = layout.name_strip();
+    // What the slots will be like with the frame asked for here.
+    let mut edges = FrameEdges {
+        left: BORDER,
+        top: BORDER,
+        right: BORDER,
+        bottom: BORDER,
     };
-    let shape = if circle {
-        "a circular ring border that touches the canvas edges; the four corners outside the ring may hold small decorations"
-    } else {
-        "a rectangular border that follows the canvas edges"
+    match side {
+        Some(Side::Left) => edges.left = 0.2,
+        Some(Side::Top) => edges.top = 0.2,
+        Some(Side::Right) => edges.right = 0.2,
+        Some(Side::Bottom) => edges.bottom = 0.2,
+        None => {}
+    }
+    let around = Around {
+        name_width,
+        frame: Some(edges),
     };
+    let slot = arrange(layout, count.max(1), &around).slots[0];
+    let (w, h) = (slot.card.w, slot.card.h);
+    let circle = layout.shape == SlotShape::Circle;
+    let pct = |part: f32, of: f32| (part / of * 100.0).round();
+
+    let ratio = match (side, layout.aspect()) {
+        (None, a) => format!("{}:{}", a.w, a.h),
+        _ => format!("{:.2}:1", w / h),
+    };
+    let kind = match w / h {
+        r if (r - 1.0).abs() < 0.02 => "square",
+        r if r < 1.0 => "portrait",
+        _ => "landscape",
+    };
+    let mut out = format!(
+        "Create a decorative frame overlay for a livestream face-cam.\n\n\
+         Canvas: width:height = {ratio} ({kind}), shown at about {w:.0}x{h:.0} px on stream. \
+         Draw it large in this proportion; if that size is not available, use the closest one and still fill it edge to edge.\n\n\
+         MOST IMPORTANT - edge to edge: "
+    );
+    out.push_str(match (circle, side) {
+        (true, None) => {
+            "the outer line of the ring touches the exact middle of all four canvas edges (0 px margin). \
+             Only the four corners outside the ring stay transparent."
+        }
+        _ => {
+            "the outer line of the border lies exactly on all four edges of the canvas: top, bottom, left and right, 0 px margin. \
+             No transparent strip, padding, shadow or glow between the border and the canvas edge. Do not draw the frame smaller than the canvas."
+        }
+    });
+    out.push_str("\n\nLayout:\n");
+    let window = if circle { "circle" } else { "rectangle" };
+    match side {
+        None if circle => out.push_str(
+            "- One circular ring border. Everything inside the ring is the video window: fully transparent.\n",
+        ),
+        None => out.push_str(
+            "- One rectangular border along the canvas edges. Everything inside it is the video window: fully transparent.\n",
+        ),
+        Some(s) => {
+            let (place, along, share) = match s {
+                Side::Top => ("top", "height", pct(h - slot.video.h, h)),
+                Side::Bottom => ("bottom", "height", pct(h - slot.video.h, h)),
+                Side::Left => ("left", "width", pct(w - slot.video.w, w)),
+                Side::Right => ("right", "width", pct(w - slot.video.w, w)),
+            };
+            let rest = match s {
+                Side::Top => "bottom",
+                Side::Bottom => "top",
+                Side::Left => "right",
+                Side::Right => "left",
+            };
+            let full = if s.is_vertical() { "width" } else { "height" };
+            out.push_str(&format!(
+                "- One card with a single border wrapped around the whole of it: the video window and the name plate together.\n\
+                 - Video window: the {rest} {:.0}% of the {along}. A {window}, fully transparent.\n\
+                 - Name plate: the {place} {share:.0}% of the {along}, across the full {full}. A solid, opaque bar that belongs to the frame.\n",
+                100.0 - share
+            ));
+        }
+    }
+    if layout.names {
+        let color = layout.name_color.0;
+        let light = crewcam_output::luma(color) > 0.45;
+        let (tone, contrast) = if light {
+            ("light", "dark")
+        } else {
+            ("dark", "light")
+        };
+        let px = layout.name_px;
+        let letters = pct(px, h).max(1.0);
+        let (col, row) = layout.name_pos.grid();
+        if side.is_some() {
+            let at = match (side.is_some_and(Side::is_vertical), col) {
+                (true, 0) => "left-aligned",
+                (true, 2) => "right-aligned",
+                _ => "centered",
+            };
+            out.push_str(&format!(
+                "- The app writes the broadcaster's name on the plate later: {at}, letters about {px:.0} px tall ({letters:.0}% of the canvas height), color #{color:06X}. \
+                 Leave the plate plain and empty there, in a {contrast} color that this {tone} text reads on; small ornaments only at its ends.\n"
+            ));
+        } else {
+            let at = match (col, row) {
+                (0, 0) => "top-left corner",
+                (1, 0) => "top center",
+                (2, 0) => "top-right corner",
+                (0, 1) => "left side, halfway down,",
+                (1, 1) => "center",
+                (2, 1) => "right side, halfway down,",
+                (0, _) => "bottom-left corner",
+                (1, _) => "bottom center",
+                _ => "bottom-right corner",
+            };
+            out.push_str(&format!(
+                "- The app writes the broadcaster's name over the video later, at the {at} of the window: letters about {px:.0} px tall ({letters:.0}% of the canvas height), {gap:.0} px from the border. \
+                 Keep ornaments small there so they do not touch it.\n",
+                gap = layout.name_gap
+            ));
+        }
+    }
+    out.push_str("\nRules:\n");
+    for line in GUIDE_LINES {
+        out.push_str("- ");
+        out.push_str(line);
+        out.push('\n');
+    }
     let concept = concept.trim();
     let concept = if concept.is_empty() {
         "[your concept]"
     } else {
         concept
     };
-    let mut out = format!(
-        "Create a decorative frame overlay for a livestream face-cam.\n\nCanvas: aspect ratio {ratio}.\nShape: {shape}.\n\nRules:\n"
-    );
-    for line in GUIDE_LINES {
-        out.push_str("- ");
-        out.push_str(line);
-        out.push('\n');
-    }
     out.push_str("\nUse the concept below for the style, colors and motifs (it may be written in Korean).\n\nConcept: ");
     out.push_str(concept);
     out
@@ -191,17 +335,84 @@ pub fn clear_middle(rgba: &[u8], w: u32, h: u32) -> bool {
 mod tests {
     use super::*;
 
+    fn slots(change: impl Fn(&mut SlotLayout)) -> SlotLayout {
+        let mut l = SlotLayout {
+            auto_size: false,
+            slot_size: 300.0,
+            ..SlotLayout::default()
+        };
+        change(&mut l);
+        l
+    }
+
     #[test]
     fn prompt_carries_the_slot_shape_and_concept() {
-        let p = prompt("벚꽃, 파스텔 핑크", (1, 1), false);
+        let p = prompt("벚꽃, 파스텔 핑크", &slots(|_| ()), 3, 0.0);
         assert!(p.contains("1:1 (square)"));
         assert!(p.contains("rectangular border"));
+        assert!(p.contains("lies exactly on all four edges"));
         assert!(p.ends_with("Concept: 벚꽃, 파스텔 핑크"));
-        let p = prompt("  ", (16, 9), true);
-        assert!(p.contains("16:9"));
-        assert!(p.contains("circular ring"));
-        assert!(p.ends_with("Concept: [your concept]"));
         assert!(GUIDE_LINES.iter().all(|l| p.contains(l)));
+        let wide = slots(|l| l.aspect = crewcam_layout::Aspect::SIXTEEN_NINE);
+        let p = prompt("  ", &wide, 3, 0.0);
+        assert!(p.contains("16:9 (landscape)"));
+        assert!(p.ends_with("Concept: [your concept]"));
+        let round = slots(|l| l.shape = SlotShape::Circle);
+        assert!(prompt("", &round, 3, 0.0).contains("circular ring"));
+    }
+
+    #[test]
+    fn prompt_follows_the_name_settings() {
+        use crewcam_layout::{NameColor, NamePos, NameSide};
+        let below = |px: f32, gap: f32| {
+            slots(|l| {
+                l.name_pos = NamePos::Bottom;
+                l.name_side = NameSide::Outside;
+                (l.name_px, l.name_gap) = (px, gap);
+            })
+        };
+        let p = prompt("", &below(24.0, 12.0), 3, 0.0);
+        // (300 + 31.2 + 24) / 0.9 = 394.7 px tall, 24% of it for the name.
+        assert!(p.contains("300x395 px") && p.contains("(portrait)"), "{p}");
+        assert!(
+            p.contains("Name plate: the bottom 24% of the height"),
+            "{p}"
+        );
+        assert!(p.contains("about 24 px tall") && p.contains("#FFFFFF"));
+        assert!(p.contains("in a dark color"));
+        // Bigger letters or gaps make a taller plate.
+        assert!(prompt("", &below(48.0, 12.0), 3, 0.0).contains("the bottom 30%"));
+        assert_ne!(p, prompt("", &below(24.0, 20.0), 3, 0.0));
+
+        let mut l = below(24.0, 12.0);
+        l.name_pos = NamePos::Right;
+        l.name_color = NameColor(0x101010);
+        let p = prompt("", &l, 3, 100.0);
+        assert!(p.contains("Name plate: the right") && p.contains("(landscape)"));
+        assert!(p.contains("in a light color"));
+
+        l.name_side = NameSide::Inside;
+        let p = prompt("", &l, 3, 100.0);
+        assert!(!p.contains("Name plate") && p.contains("right side, halfway down"));
+        l.names = false;
+        assert!(!prompt("", &l, 3, 100.0).contains("broadcaster's name"));
+    }
+
+    #[test]
+    fn the_outside_is_covered_in_the_preview() {
+        // A ring: its corners lie outside.
+        let img = image::RgbaImage::from_fn(100, 100, |x, y| {
+            let r = ((x as f32 - 49.5).powi(2) + (y as f32 - 49.5).powi(2)).sqrt();
+            image::Rgba([9, 9, 9, if (40.0..50.0).contains(&r) { 255 } else { 0 }])
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        let f = decode(&out.into_inner(), PathBuf::from("ring.png")).unwrap();
+        let [light, _] = f.covers.as_ref().unwrap();
+        let px = light.as_bytes(0).unwrap();
+        let [_, r, g, b] = Theme::LIGHT.canvas.to_be_bytes();
+        assert_eq!(&px[..4], &[b, g, r, 255], "corner");
+        assert_eq!(px[(50 * 100 + 50) * 4 + 3], 0, "middle");
     }
 
     fn png(w: u32, h: u32) -> Vec<u8> {

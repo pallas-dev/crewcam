@@ -40,6 +40,10 @@ opt-level = 3
 [profile.dev.package.crewcam-face]
 opt-level = 3
 
+# So is examining a frame picture.
+[profile.dev.package.crewcam-output]
+opt-level = 3
+
 # What users download: smaller and faster, no debug info in the exe.
 [profile.release]
 lto = "thin"

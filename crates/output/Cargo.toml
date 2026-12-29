@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 crewcam-decode.workspace = true
+crewcam-layout.workspace = true
 thiserror.workspace = true
 windows-numerics = "0.3.1"
 windows-registry = "0.6.1"

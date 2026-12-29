@@ -2,6 +2,7 @@
 
 use crate::{
     assets::Icon,
+    color::{Hsv, parse_hex},
     desktop::{self, Tray, TrayAction},
     frame::{self, LoadedFrame},
     ingest::{FaceState, Ingest, IngestState, Stats},
@@ -13,8 +14,9 @@ use crate::{
 use crewcam_decode::PreviewFrame;
 use crewcam_face::Rect as FaceRect;
 use crewcam_layout::{
-    Aspect, CANVAS, GAP_RANGE, LayoutKind, NameColor, NamePos, NameSide, NameSize, NoFace,
-    SLOT_SIZE_RANGE, SlotLayout, SlotShape,
+    Around, Aspect, CANVAS, GAP_RANGE, LayoutKind, NAME_GAP_RANGE, NAME_PX_RANGE, NameColor,
+    NamePos, NameSide, NoFace, Placement, SLOT_SIZE_RANGE, SlotLayout, SlotShape, arrange,
+    name_width,
     order::{self, DropAction, SortMode, Source},
 };
 use crewcam_output::{
@@ -117,6 +119,60 @@ pub struct PickerView {
     pub faces: Vec<FaceRect>,
 }
 
+/// Part of the colour picker being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorDrag {
+    /// The saturation/value square.
+    Square,
+    Hue,
+}
+
+/// Korean fonts by their English and Korean names. Windows lists a font under
+/// either, depending on the font and the system language.
+const FONT_LABELS: [(&str, &str); 16] = [
+    ("Pretendard", "프리텐다드"),
+    ("Malgun Gothic", "맑은 고딕"),
+    ("Noto Sans KR", "본고딕"),
+    ("NanumGothic", "나눔고딕"),
+    ("NanumSquare", "나눔스퀘어"),
+    ("NanumSquareRound", "나눔스퀘어라운드"),
+    ("NanumBarunGothic", "나눔바른고딕"),
+    ("NanumMyeongjo", "나눔명조"),
+    ("Black Han Sans", "검은고딕"),
+    ("Jua", "주아"),
+    ("Do Hyeon", "도현"),
+    ("Gmarket Sans", "지마켓 산스"),
+    ("Gulim", "굴림"),
+    ("Dotum", "돋움"),
+    ("Batang", "바탕"),
+    ("Gungsuh", "궁서"),
+];
+
+/// The English and Korean names of `family`, if it is a known Korean font.
+fn font_names(family: &str) -> Option<(&'static str, &'static str)> {
+    FONT_LABELS
+        .into_iter()
+        .find(|(en, ko)| *en == family || *ko == family)
+}
+
+/// A font family as shown: by its Korean name, if it has one.
+pub fn font_label(family: &str) -> String {
+    font_names(family).map_or(family, |(_, ko)| ko).to_string()
+}
+
+/// Whether `family` or its other name contains `query` (lower case).
+fn font_matches(family: &str, query: &str) -> bool {
+    let has = |name: &str| name.to_lowercase().contains(query);
+    has(family) || font_names(family).is_some_and(|(en, ko)| has(en) || has(ko))
+}
+
+/// Korean fonts first, then by name.
+fn font_order(family: &str) -> (bool, String) {
+    let korean = |c: char| ('가'..='힣').contains(&c);
+    let label = font_label(family);
+    (!label.contains(korean), label.to_lowercase())
+}
+
 pub struct Editor {
     pub sources: Vec<Source>,
     pub status: HashMap<String, SourceStatus>,
@@ -159,8 +215,20 @@ pub struct Editor {
     pub frame_error: Option<String>,
     /// Installed font families, for the name font.
     pub fonts: Vec<SharedString>,
-    /// Search among them.
+    /// The font list is open, and the search in it.
+    pub font_open: bool,
     pub font_input: Entity<TextInput>,
+    /// Name size and distance fields.
+    pub name_px_input: Entity<TextInput>,
+    pub name_gap_input: Entity<TextInput>,
+    /// The custom name colour picker: open, its handles, its `#RRGGBB` field,
+    /// the part being dragged and where the parts were drawn.
+    pub color_open: bool,
+    pub hsv: Hsv,
+    pub hex_input: Entity<TextInput>,
+    pub color_drag: Option<ColorDrag>,
+    pub square_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub hue_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// 「AI 생성 프롬프트」 open, its concept field, and whether it was just copied.
     pub ai_prompt_open: bool,
     pub concept_input: Entity<TextInput>,
@@ -215,9 +283,12 @@ impl Editor {
             })
         };
         let (size_input, gap_input) = (number(cx), number(cx));
+        let (name_px_input, name_gap_input) = (number(cx), number(cx));
+        let hex_input = number(cx);
         let font_input = cx.new(|cx| {
-            let mut input = TextInput::new("설치된 폰트 이름으로 찾기", theme, cx);
+            let mut input = TextInput::new("폰트 이름으로 찾기", theme, cx);
             input.leading = Some(Icon::Search);
+            input.compact = true;
             input
         });
         let concept_input =
@@ -229,7 +300,7 @@ impl Editor {
             .filter(|f| !f.starts_with('@') && !f.starts_with('.'))
             .map(SharedString::from)
             .collect();
-        fonts.sort_by_key(|f| f.to_lowercase());
+        fonts.sort_by_key(|f| font_order(f));
         fonts.dedup();
 
         let subscriptions = vec![
@@ -265,7 +336,43 @@ impl Editor {
                     InputEvent::Changed => {}
                 },
             ),
+            cx.subscribe(
+                &name_px_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(text) => this.type_name_px(text, cx),
+                    InputEvent::Cancel => this.show_numbers(true, cx),
+                    InputEvent::Changed => {}
+                },
+            ),
+            cx.subscribe(
+                &name_gap_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(text) => this.type_name_gap(text, cx),
+                    InputEvent::Cancel => this.show_numbers(true, cx),
+                    InputEvent::Changed => {}
+                },
+            ),
+            cx.subscribe(
+                &hex_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Submit(text) => this.type_hex(text, cx),
+                    InputEvent::Cancel => this.show_numbers(true, cx),
+                    InputEvent::Changed => {}
+                },
+            ),
             // Leaving a number field takes what was typed.
+            cx.on_blur(&name_px_input.focus_handle(cx), window, |this, _, cx| {
+                let text = this.name_px_input.read(cx).text();
+                this.type_name_px(&text, cx)
+            }),
+            cx.on_blur(&name_gap_input.focus_handle(cx), window, |this, _, cx| {
+                let text = this.name_gap_input.read(cx).text();
+                this.type_name_gap(&text, cx)
+            }),
+            cx.on_blur(&hex_input.focus_handle(cx), window, |this, _, cx| {
+                let text = this.hex_input.read(cx).text();
+                this.type_hex(&text, cx)
+            }),
             cx.on_blur(&size_input.focus_handle(cx), window, |this, _, cx| {
                 let text = this.size_input.read(cx).text();
                 this.type_size(&text, cx)
@@ -275,10 +382,22 @@ impl Editor {
                 this.type_gap(&text, cx)
             }),
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
-            // Font matches and the prompt follow what is typed.
-            cx.subscribe(&font_input, |_: &mut Self, _, _: &InputEvent, cx| {
-                cx.notify()
-            }),
+            // The font list and the prompt follow what is typed.
+            cx.subscribe(
+                &font_input,
+                |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    // Enter takes the first match.
+                    InputEvent::Submit(text) => {
+                        if !text.trim().is_empty()
+                            && let Some(font) = this.listed_fonts(cx).into_iter().next()
+                        {
+                            this.pick_font(font, cx);
+                        }
+                    }
+                    InputEvent::Cancel => this.close_fonts(cx),
+                    InputEvent::Changed => cx.notify(),
+                },
+            ),
             cx.subscribe(
                 &concept_input,
                 |this: &mut Self, _, event: &InputEvent, cx| match event {
@@ -306,6 +425,12 @@ impl Editor {
         // Live state is never trusted from disk; it is refreshed right away.
         sources.iter_mut().for_each(|s| s.live = false);
         let adding = sources.is_empty();
+        let start = Hsv {
+            h: 0.92,
+            s: 0.5,
+            v: 1.0,
+        };
+        let hsv = Hsv::from_rgb(saved.layout.name_color.0, start);
 
         let mut editor = Self {
             sources,
@@ -333,7 +458,16 @@ impl Editor {
             frame_path: saved.frame,
             frame_error: None,
             fonts,
+            font_open: false,
             font_input,
+            name_px_input,
+            name_gap_input,
+            color_open: false,
+            hsv,
+            hex_input,
+            color_drag: None,
+            square_bounds: Rc::default(),
+            hue_bounds: Rc::default(),
             ai_prompt_open: false,
             concept_input,
             ai_prompt_copied: false,
@@ -451,6 +585,23 @@ impl Editor {
         }
     }
 
+    /// Where `names`, in on-air order, go on the canvas, with room for the
+    /// names outside the video and the frame around them.
+    pub fn placement(&self, names: &[&str]) -> Placement {
+        let around = Around {
+            name_width: self.widest(names),
+            frame: self.frame.as_ref().map(|f| f.output.edges()),
+        };
+        arrange(&self.layout, names.len(), &around)
+    }
+
+    fn widest(&self, names: &[&str]) -> f32 {
+        names
+            .iter()
+            .map(|n| name_width(n, self.layout.name_px))
+            .fold(0.0, f32::max)
+    }
+
     /// Hands the output the current canvas: every on-air slot whose video
     /// is being received, at its place in the layout.
     fn sync_output(&self, receiving: &[String]) {
@@ -460,16 +611,17 @@ impl Editor {
         let (w, h) = CANVAS;
         let display = order::sorted(&self.sources, self.sort);
         let air = order::on_air(&display);
+        let names: Vec<&str> = air.iter().map(|s| s.name.as_str()).collect();
+        let placed = self.placement(&names);
         let slots = air
             .iter()
-            .zip(crewcam_layout::compute(&self.layout, air.len()))
+            .zip(placed.slots)
             .filter(|(s, _)| receiving.contains(&s.id))
             .map(|(s, r)| OutputSlot {
                 source: s.id.clone(),
-                x: r.x,
-                y: r.y,
-                w: r.w,
-                h: r.h,
+                video: r.video,
+                frame: r.frame,
+                name: r.name,
                 label: self.layout.names.then(|| s.name.clone()),
             })
             .collect();
@@ -486,17 +638,13 @@ impl Editor {
                 NoFace::Black => Faceless::Black,
             },
             sharpen: self.sharpen.amount(),
-            label: {
-                let (col, row) = self.layout.name_pos.grid();
-                LabelStyle {
-                    col,
-                    row,
-                    outside: self.layout.name_side == NameSide::Outside,
-                    color: self.layout.name_color.0,
-                    font: self.layout.name_font.clone(),
-                    scale: self.layout.name_size.scale(),
-                }
+            label: LabelStyle {
+                color: self.layout.name_color.0,
+                font: self.layout.name_font.clone(),
+                size: self.layout.name_px,
             },
+            align: placed.align,
+            split: placed.split,
             frame: self.frame.as_ref().map(|f| f.output.clone()),
         });
         output.set_enabled(self.spout);
@@ -522,35 +670,140 @@ impl Editor {
         self.changed(cx);
     }
 
-    pub fn set_name_size(&mut self, size: NameSize, cx: &mut Context<Self>) {
-        self.layout.name_size = size;
+    fn set_name_px(&mut self, px: f32, cx: &mut Context<Self>) {
+        self.layout.name_px = px.round().clamp(NAME_PX_RANGE.0, NAME_PX_RANGE.1);
         self.changed(cx);
     }
+
+    pub fn nudge_name_px(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_name_px(self.layout.name_px + delta, cx);
+    }
+
+    fn type_name_px(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.name_px_input.read(cx).is_editing()
+            && let Some(v) = parse_px(text)
+        {
+            self.set_name_px(v, cx);
+        }
+        self.show_numbers(true, cx);
+    }
+
+    fn set_name_gap(&mut self, gap: f32, cx: &mut Context<Self>) {
+        self.layout.name_gap = gap.round().clamp(NAME_GAP_RANGE.0, NAME_GAP_RANGE.1);
+        self.changed(cx);
+    }
+
+    pub fn nudge_name_gap(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_name_gap(self.layout.name_gap + delta, cx);
+    }
+
+    fn type_name_gap(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.name_gap_input.read(cx).is_editing()
+            && let Some(v) = parse_px(text)
+        {
+            self.set_name_gap(v, cx);
+        }
+        self.show_numbers(true, cx);
+    }
+
+    // ---- name colour ---------------------------------------------------------
 
     pub fn set_name_color(&mut self, color: u32, cx: &mut Context<Self>) {
         self.layout.name_color = NameColor(color);
+        self.hsv = Hsv::from_rgb(color, self.hsv);
         self.changed(cx);
     }
 
-    /// `None` for the default font.
-    pub fn set_name_font(&mut self, font: Option<String>, cx: &mut Context<Self>) {
-        self.layout.name_font = font;
-        self.changed(cx);
+    /// 「직접 고르기」: opens or closes the picker.
+    pub fn toggle_color(&mut self, cx: &mut Context<Self>) {
+        self.color_open = !self.color_open;
+        cx.notify();
     }
 
-    /// Installed font families whose name contains what is typed in the font
-    /// search, at most `limit`.
-    pub fn font_matches(&self, limit: usize, cx: &gpui::App) -> Vec<SharedString> {
-        let query = self.font_input.read(cx).text().trim().to_lowercase();
-        if query.is_empty() {
-            return Vec::new();
+    fn type_hex(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.hex_input.read(cx).is_editing()
+            && let Some(color) = parse_hex(text)
+        {
+            self.set_name_color(color, cx);
         }
-        self.fonts
+        self.show_numbers(true, cx);
+    }
+
+    /// Starts dragging in `part` of the picker, at `pos`.
+    pub fn color_down(&mut self, part: ColorDrag, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.color_drag = Some(part);
+        self.color_move(pos, cx);
+    }
+
+    /// Follows a drag, also outside the part it started in.
+    pub fn color_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(part) = self.color_drag else {
+            return;
+        };
+        let bounds = match part {
+            ColorDrag::Square => &self.square_bounds,
+            ColorDrag::Hue => &self.hue_bounds,
+        };
+        let Some((x, y)) = point_in(bounds.get(), pos) else {
+            return;
+        };
+        match part {
+            ColorDrag::Square => (self.hsv.s, self.hsv.v) = (x, 1.0 - y),
+            // The far end is red again, as the near one: stop just short.
+            ColorDrag::Hue => self.hsv.h = x.min(0.999),
+        }
+        self.layout.name_color = NameColor(self.hsv.to_rgb());
+        // Shown and sent right away; saved when let go.
+        self.sync_ingest(cx);
+        self.show_numbers(true, cx);
+        cx.notify();
+    }
+
+    pub fn color_up(&mut self, cx: &mut Context<Self>) {
+        if self.color_drag.take().is_some() {
+            self.changed(cx);
+        }
+    }
+
+    // ---- name font -----------------------------------------------------------
+
+    /// Opens the font list with its search focused, or closes it.
+    pub fn toggle_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.font_open {
+            return self.close_fonts(cx);
+        }
+        self.font_open = true;
+        self.font_input.update(cx, |i, cx| i.clear(cx));
+        let focus = self.font_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_fonts(&mut self, cx: &mut Context<Self>) {
+        self.font_open = false;
+        cx.notify();
+    }
+
+    /// Uses `font` (`None` for the default one) for names and closes the list.
+    pub fn pick_font(&mut self, font: Option<SharedString>, cx: &mut Context<Self>) {
+        self.layout.name_font = font.map(|f| f.to_string());
+        self.font_open = false;
+        self.changed(cx);
+    }
+
+    /// The font list: installed families whose name (or Korean name) contains
+    /// what is typed in the search; all of them, after the default one
+    /// (`None`), when nothing is.
+    pub fn listed_fonts(&self, cx: &gpui::App) -> Vec<Option<SharedString>> {
+        let query = self.font_input.read(cx).text().trim().to_lowercase();
+        let default = query.is_empty().then_some(None);
+        let found = self
+            .fonts
             .iter()
-            .filter(|f| f.to_lowercase().contains(&query))
-            .take(limit)
+            .filter(|f| font_matches(f, &query))
             .cloned()
-            .collect()
+            .map(Some);
+        default.into_iter().chain(found).collect()
     }
 
     // ---- AI frame prompt ------------------------------------------------------
@@ -568,13 +821,17 @@ impl Editor {
         cx.notify();
     }
 
-    /// The prompt for the concept typed in, for slots as they are now.
+    /// The prompt for the concept typed in, for slots and names as they are
+    /// set now.
     pub fn ai_prompt(&self, cx: &gpui::App) -> String {
-        let aspect = self.layout.aspect();
+        let display = order::sorted(&self.sources, self.sort);
+        let air = order::on_air(&display);
+        let names: Vec<&str> = air.iter().map(|s| s.name.as_str()).collect();
         frame::prompt(
             &self.concept_input.read(cx).text(),
-            (aspect.w as u32, aspect.h as u32),
-            self.layout.shape == SlotShape::Circle,
+            &self.layout,
+            names.len(),
+            self.widest(&names),
         )
     }
 
@@ -650,7 +907,7 @@ impl Editor {
         self.frame_path = Some(f.path.clone());
         self.frame_error = None;
         if let Some(old) = self.frame.replace(f) {
-            cx.drop_image(old.image, None);
+            old.images().for_each(|i| cx.drop_image(i, None));
         }
         self.changed(cx);
     }
@@ -658,7 +915,7 @@ impl Editor {
     /// 「없애기」: back to plain slots.
     pub fn clear_frame(&mut self, cx: &mut Context<Self>) {
         if let Some(old) = self.frame.take() {
-            cx.drop_image(old.image, None);
+            old.images().for_each(|i| cx.drop_image(i, None));
         }
         self.frame_path = None;
         self.frame_error = None;
@@ -711,15 +968,7 @@ impl Editor {
 
     /// Pointer position over the picker frame, normalized and kept inside it.
     fn frame_point(&self, pos: Point<Pixels>) -> Option<(f32, f32)> {
-        let b = self.picker.as_ref()?.bounds.get();
-        let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-        if w < 1.0 || h < 1.0 {
-            return None;
-        }
-        Some((
-            (f32::from(pos.x - b.origin.x) / w).clamp(0.0, 1.0),
-            (f32::from(pos.y - b.origin.y) / h).clamp(0.0, 1.0),
-        ))
+        point_in(self.picker.as_ref()?.bounds.get(), pos)
     }
 
     pub fn region_down(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1376,10 +1625,15 @@ impl Editor {
             return self.layout.slot_size;
         }
         let display = order::sorted(&self.sources, self.sort);
-        let count = order::on_air(&display).len().max(1);
-        crewcam_layout::compute(&self.layout, count)
+        let air = order::on_air(&display);
+        let mut names: Vec<&str> = air.iter().map(|s| s.name.as_str()).collect();
+        if names.is_empty() {
+            names.push("");
+        }
+        self.placement(&names)
+            .slots
             .first()
-            .map_or(self.layout.slot_size, |r| r.w)
+            .map_or(self.layout.slot_size, |s| s.video.w)
     }
 
     pub fn set_auto_size(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1436,12 +1690,21 @@ impl Editor {
         self.show_numbers(true, cx);
     }
 
-    /// Puts the current slot size and gap in their fields. Without `force`,
+    /// Puts the current sizes, distances and name colour in their fields. Without `force`,
     /// a field being typed in is left alone.
     pub fn show_numbers(&mut self, force: bool, cx: &mut Context<Self>) {
         let size = format!("{:.0}", self.shown_slot_size());
         let gap = format!("{:.0}", self.layout.gap);
-        for (input, text) in [(&self.size_input, size), (&self.gap_input, gap)] {
+        let name_px = format!("{:.0}", self.layout.name_px);
+        let name_gap = format!("{:.0}", self.layout.name_gap);
+        let hex = format!("#{:06X}", self.layout.name_color.0);
+        for (input, text) in [
+            (&self.size_input, size),
+            (&self.gap_input, gap),
+            (&self.name_px_input, name_px),
+            (&self.name_gap_input, name_gap),
+            (&self.hex_input, hex),
+        ] {
             input.update(cx, |i, cx| {
                 if (force || !i.is_editing()) && i.text() != text {
                     i.show(text, cx);
@@ -1474,6 +1737,18 @@ impl Editor {
     }
 }
 
+/// `pos` within `bounds`, 0 to 1 both ways and kept inside.
+fn point_in(bounds: Bounds<Pixels>, pos: Point<Pixels>) -> Option<(f32, f32)> {
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    Some((
+        (f32::from(pos.x - bounds.origin.x) / w).clamp(0.0, 1.0),
+        (f32::from(pos.y - bounds.origin.y) / h).clamp(0.0, 1.0),
+    ))
+}
+
 /// A number typed in a field; a trailing "px" and spaces are fine.
 fn parse_px(text: &str) -> Option<f32> {
     let t = text.trim().trim_end_matches("px").trim();
@@ -1498,7 +1773,19 @@ fn around_face(face: FaceRect) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{FaceRect, around_face, parse_px};
+    use super::{FaceRect, around_face, font_label, font_matches, font_order, parse_px};
+
+    #[test]
+    fn fonts_are_found_by_either_name() {
+        for family in ["Gulim", "굴림"] {
+            assert_eq!(font_label(family), "굴림");
+            assert!(font_matches(family, "gul") && font_matches(family, "굴"));
+        }
+        assert!(font_matches("Arial", "") && !font_matches("Arial", "굴"));
+        let mut list = ["Arial", "굴림", "Malgun Gothic", "궁서"];
+        list.sort_by_key(|f| font_order(f));
+        assert_eq!(list, ["굴림", "궁서", "Malgun Gothic", "Arial"]);
+    }
 
     #[test]
     fn a_clicked_face_gets_a_region_with_room_around_it() {
