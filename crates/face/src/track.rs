@@ -9,12 +9,17 @@
 //! - frames that face head-and-shoulders at the slot's aspect ratio;
 //! - ignores small movements (dead zone) and eases into big ones, so the
 //!   crop does not wobble;
+//! - judges the face size by a trimmed mean of the last few detections, and
+//!   zooms only on a clear, lasting change, slower than it pans: detected
+//!   boxes swing Â±10% or more from one look to the next, and following that
+//!   made the zoom pump in and out;
 //! - falls back to the whole frame when nobody has been seen for a while.
 //!
 //! Internally positions are in frame-height units (x in `0..aspect`, y in
 //! `0..1`) so that distances mean the same on both axes.
 
 use crate::Rect;
+use std::collections::VecDeque;
 
 /// How a face is placed in the crop.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,17 +49,70 @@ const MATCH_DISTANCE: f32 = 1.2;
 const KEEP_LOST: f64 = 1.5;
 /// Show the whole frame after no face for this long (s).
 const RELEASE: f64 = 4.0;
-/// Easing time constant (s).
+/// Easing time constant for panning (s).
 const EASE: f64 = 0.28;
-/// The crop only moves once the ideal crop is this far away (fraction of crop height).
+/// Easing time constant for zooming (s): slower, a size change is never sudden.
+const ZOOM_EASE: f64 = 0.7;
+/// The crop only pans once the ideal crop is this far away (fraction of crop height).
 const DEAD_ZONE: f32 = 0.07;
-/// How much of each new detection is blended into the followed face box.
+/// The crop only zooms once the ideal height differs by this fraction.
+const ZOOM_DEAD_ZONE: f32 = 0.15;
+/// How much of each new detection's position is blended into the followed face.
 const BOX_BLEND: f32 = 0.5;
+/// Detections whose size is pooled (at 4 a second, ~2.25 s).
+const SIZE_HISTORY: usize = 9;
+/// Of those, this many of the biggest and of the smallest are left out.
+const SIZE_TRIM: usize = 2;
+/// Time constant of the slower size estimate that decides when to zoom (s).
+const SIZE_SLOW: f64 = 1.0;
+/// Once a zoom starts (or a new face is followed), the crop height follows
+/// the size this long, then holds again (s).
+const ZOOM_FOLLOW: f64 = 2.5;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Followed {
+    /// Blended position, pooled size.
     face: Rect,
     last_seen: f64,
+    /// Latest detected sizes (w, h), oldest first.
+    sizes: VecDeque<(f32, f32)>,
+    /// The pooled height, smoothed further: when it is clearly off, zoom.
+    slow_h: f32,
+}
+
+impl Followed {
+    fn new(face: Rect, t: f64) -> Self {
+        Self {
+            face,
+            last_seen: t,
+            sizes: VecDeque::from([(face.w, face.h)]),
+            slow_h: face.h,
+        }
+    }
+
+    /// Takes in a detection of the same face.
+    fn see(&mut self, f: &Rect, t: f64) {
+        if self.sizes.len() == SIZE_HISTORY {
+            self.sizes.pop_front();
+        }
+        self.sizes.push_back((f.w, f.h));
+        let (w, h) = (
+            trimmed_mean(self.sizes.iter().map(|s| s.0)),
+            trimmed_mean(self.sizes.iter().map(|s| s.1)),
+        );
+        let (ox, oy) = self.face.center();
+        let (fx, fy) = f.center();
+        let (cx, cy) = (lerp(ox, fx, BOX_BLEND), lerp(oy, fy, BOX_BLEND));
+        self.face = Rect {
+            x: cx - w / 2.0,
+            y: cy - h / 2.0,
+            w,
+            h,
+        };
+        let k = (1.0 - (-(t - self.last_seen).max(0.0) / SIZE_SLOW).exp()) as f32;
+        self.slow_h = lerp(self.slow_h, h, k);
+        self.last_seen = t;
+    }
 }
 
 /// Face-following crop for one video source.
@@ -66,7 +124,23 @@ pub struct Tracker {
     goal: Option<Rect>,
     /// Crop shown right now.
     current: Option<Rect>,
+    /// Until when the crop height follows the face size (see [`ZOOM_FOLLOW`]).
+    zoom_until: f64,
     last_t: Option<f64>,
+}
+
+/// Mean of `values` without the [`SIZE_TRIM`] biggest and smallest, once
+/// there are enough of them to spare; outliers (a hand, the other model's
+/// box) drop out and the rest averages the jitter down.
+fn trimmed_mean(values: impl Iterator<Item = f32>) -> f32 {
+    let mut v: Vec<f32> = values.collect();
+    v.sort_by(f32::total_cmp);
+    if v.len() <= 2 * SIZE_TRIM {
+        // Too few to trim: the median, which no single outlier moves far.
+        return v.get(v.len() / 2).copied().unwrap_or(0.0);
+    }
+    let kept = &v[SIZE_TRIM..v.len() - SIZE_TRIM];
+    kept.iter().sum::<f32>() / kept.len().max(1) as f32
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -132,14 +206,7 @@ impl Tracker {
                 .filter(|(_, d)| *d <= reach)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((f, _)) = nearest {
-                let o = followed.face;
-                followed.face = Rect {
-                    x: lerp(o.x, f.x, BOX_BLEND),
-                    y: lerp(o.y, f.y, BOX_BLEND),
-                    w: lerp(o.w, f.w, BOX_BLEND),
-                    h: lerp(o.h, f.h, BOX_BLEND),
-                };
-                followed.last_seen = t;
+                followed.see(f, t);
                 return;
             }
             if t - followed.last_seen < KEEP_LOST {
@@ -148,10 +215,8 @@ impl Tracker {
         }
         // Start following the biggest face.
         if let Some(f) = faces.iter().max_by(|a, b| a.area().total_cmp(&b.area())) {
-            self.followed = Some(Followed {
-                face: *f,
-                last_seen: t,
-            });
+            self.followed = Some(Followed::new(*f, t));
+            self.zoom_until = t + ZOOM_FOLLOW;
         }
     }
 
@@ -164,22 +229,37 @@ impl Tracker {
 
     /// Whether a face is being followed at time `t`.
     pub fn has_face(&self, t: f64) -> bool {
-        self.followed.is_some_and(|f| t - f.last_seen < RELEASE)
+        self.followed
+            .as_ref()
+            .is_some_and(|f| t - f.last_seen < RELEASE)
     }
 
-    /// The ideal crop right now, before easing.
-    fn ideal(&self, out_aspect: f32, frame_aspect: f32, t: f64) -> Rect {
+    /// Crop height that frames a face `face_h` tall.
+    fn crop_height(&self, face_h: f32, max_h: f32) -> f32 {
+        let fr = &self.framing;
+        (face_h / fr.face_height.max(0.05)).clamp(fr.min_crop.min(max_h), max_h)
+    }
+
+    /// The ideal crop right now, before easing; with `height`, the best crop
+    /// of that height instead.
+    fn ideal(&self, out_aspect: f32, frame_aspect: f32, t: f64, height: Option<f32>) -> Rect {
         let max_h = max_height(out_aspect, frame_aspect);
-        match self.followed.filter(|f| t - f.last_seen < RELEASE) {
+        match self.followed.as_ref().filter(|f| t - f.last_seen < RELEASE) {
             Some(f) => {
                 let fr = &self.framing;
-                let h = (f.face.h / fr.face_height.max(0.05)).clamp(fr.min_crop.min(max_h), max_h);
+                let h = height.unwrap_or_else(|| self.crop_height(f.face.h, max_h));
                 let (cx, fcy) = f.face.center();
                 // Face center sits `face_y` down from the top.
                 let cy = fcy - fr.face_y * h + h / 2.0;
                 place(cx, cy, h, out_aspect, frame_aspect)
             }
-            None => place(frame_aspect / 2.0, 0.5, max_h, out_aspect, frame_aspect),
+            None => place(
+                frame_aspect / 2.0,
+                0.5,
+                height.unwrap_or(max_h),
+                out_aspect,
+                frame_aspect,
+            ),
         }
     }
 
@@ -187,7 +267,7 @@ impl Tracker {
     /// normalized coordinates of a frame with `frame_aspect` (w / h).
     pub fn crop(&mut self, out_aspect: f32, frame_aspect: f32, t: f64) -> Rect {
         let out_aspect = out_aspect.max(0.05);
-        let ideal = self.ideal(out_aspect, frame_aspect, t);
+        let ideal = self.ideal(out_aspect, frame_aspect, t, None);
 
         // A different output shape (preset change) snaps straight to the new crop.
         let shape_changed = self
@@ -200,13 +280,32 @@ impl Tracker {
 
         let goal = match self.goal {
             Some(g) => {
+                // Zoom and pan are judged apart: the zoom only on a clear
+                // size change, the position against the crop at the height
+                // kept, so the face sits where the framing wants it.
+                // The slow size estimate decides when to zoom; then the
+                // height follows the size for a while, so the zoom goes all
+                // the way instead of stopping at the first step. A newly
+                // followed face starts out following, while its size pools.
+                let max_h = max_height(out_aspect, frame_aspect);
+                let slow = match self.followed.as_ref().filter(|f| t - f.last_seen < RELEASE) {
+                    Some(f) => self.crop_height(f.slow_h, max_h),
+                    None => ideal.h,
+                };
+                if (g.h - slow).abs() > ZOOM_DEAD_ZONE * g.h {
+                    self.zoom_until = t + ZOOM_FOLLOW;
+                }
+                let zoom = t < self.zoom_until && (g.h - ideal.h).abs() > 0.01 * g.h;
+                let at = if zoom {
+                    ideal
+                } else {
+                    self.ideal(out_aspect, frame_aspect, t, Some(g.h))
+                };
                 let (gx, gy) = g.center();
-                let (ix, iy) = ideal.center();
+                let (ix, iy) = at.center();
                 let limit = DEAD_ZONE * g.h;
-                let moved = (gx - ix).abs() > limit
-                    || (gy - iy).abs() > limit
-                    || (g.h - ideal.h).abs() > limit;
-                if moved { ideal } else { g }
+                let pan = (gx - ix).abs() > limit || (gy - iy).abs() > limit;
+                if zoom || pan { at } else { g }
             }
             None => ideal,
         };
@@ -218,12 +317,13 @@ impl Tracker {
             None => goal,
             Some(c) => {
                 let k = (1.0 - (-dt / EASE).exp()) as f32;
+                let kz = (1.0 - (-dt / ZOOM_EASE).exp()) as f32;
                 let (cx, cy) = c.center();
                 let (gx, gy) = goal.center();
                 place(
                     lerp(cx, gx, k),
                     lerp(cy, gy, k),
-                    lerp(c.h, goal.h, k),
+                    lerp(c.h, goal.h, kz),
                     out_aspect,
                     frame_aspect,
                 )
@@ -253,6 +353,130 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
+    }
+
+    /// Deterministic noise in -1..1.
+    struct Noise(u64);
+    impl Noise {
+        fn next(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        }
+    }
+
+    /// Runs `secs` of a face whose detected height is `h(t, noise)` at 4 Hz,
+    /// with the crop drawn at 60 fps; returns (time, crop height) per frame.
+    fn run(
+        seed: u64,
+        secs: f64,
+        center: (f32, f32),
+        mut h: impl FnMut(f64, &mut Noise) -> f32,
+    ) -> Vec<(f64, f32)> {
+        let mut t = Tracker::default();
+        let mut noise = Noise(seed);
+        let mut out = Vec::new();
+        let mut next_detect = 0.0;
+        let mut now = 0.0;
+        while now < secs {
+            if now >= next_detect {
+                let fh = h(now, &mut noise);
+                let (cx, cy) = (
+                    center.0 + noise.next() * 0.003,
+                    center.1 + noise.next() * 0.003,
+                );
+                t.update(&[face(cx, cy, fh)], WIDE, now);
+                next_detect += 0.25;
+            }
+            out.push((now, t.crop(1.0, WIDE, now).h));
+            now += 1.0 / 60.0;
+        }
+        out
+    }
+
+    /// How often the zoom turns around (grows, then shrinks, â¦), ignoring
+    /// sub-0.1% wiggles, and the spread of crop heights, after `from` seconds.
+    fn pumping(samples: &[(f64, f32)], from: f64, until: f64, min: f32) -> (usize, f32) {
+        let hs: Vec<f32> = samples
+            .iter()
+            .filter(|s| s.0 >= from && s.0 < until)
+            .map(|s| s.1)
+            .collect();
+        let (mut turns, mut dir) = (0, 0i8);
+        let mut anchor = hs[0];
+        for &h in &hs {
+            let d = h - anchor;
+            if d.abs() < anchor * min {
+                continue;
+            }
+            let now = if d > 0.0 { 1 } else { -1 };
+            if dir != 0 && now != dir {
+                turns += 1;
+            }
+            dir = now;
+            anchor = h;
+        }
+        let (lo, hi) = hs
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), &h| (lo.min(h), hi.max(h)));
+        let mean = hs.iter().sum::<f32>() / hs.len() as f32;
+        (turns, (hi - lo) / mean)
+    }
+
+    #[test]
+    fn noisy_face_sizes_do_not_pump_the_zoom() {
+        // Box height jitters Â±12%, and one detection in ten is 35% too big
+        // (the other model, a hand, a turned head).
+        for seed in 1..=20 {
+            let samples = run(seed, 20.0, (0.5, 0.45), |_, n| {
+                let outlier = n.next() > 0.8;
+                0.2 * (1.0 + 0.12 * n.next()) * if outlier { 1.35 } else { 1.0 }
+            });
+            // Steady state, once the size has been pooled and eased into.
+            let (turns, spread) = pumping(&samples, 4.0, f64::MAX, 0.001);
+            let (e1, es) = pumping(&samples, 0.0, 4.0, 0.001);
+            let (early, _) = pumping(&samples, 0.0, 4.0, 0.02);
+            println!(
+                "seed {seed}: settling {e1} turns, spread {:.1}%",
+                es * 100.0
+            );
+            assert!(early <= 2, "seed {seed}: {early} turns while settling");
+            println!(
+                "seed {seed}: {turns} zoom turns, spread {:.1}%",
+                spread * 100.0
+            );
+            assert!(turns <= 1, "seed {seed}: zoom turned around {turns} times");
+            assert!(
+                spread < 0.05,
+                "seed {seed}: crop height spread {:.1}%",
+                spread * 100.0
+            );
+        }
+    }
+
+    #[test]
+    fn real_size_changes_are_still_followed() {
+        // Leaning in: the face grows 50% at 5 s.
+        let samples = run(7, 12.0, (0.5, 0.45), |t, n| {
+            let base = if t < 5.0 { 0.2 } else { 0.3 };
+            base * (1.0 + 0.08 * n.next())
+        });
+        let before = samples.iter().rev().find(|s| s.0 < 5.0).unwrap().1;
+        let after = samples.last().unwrap().1;
+        let fr = Framing::default();
+        assert!(
+            (before - 0.2 / fr.face_height).abs() / before < 0.06,
+            "before {before}"
+        );
+        assert!(
+            (after - 0.3 / fr.face_height).abs() / after < 0.06,
+            "after {after}"
+        );
+        // Got most of the way within 3 s of the change.
+        let at8 = samples.iter().find(|s| s.0 >= 8.0).unwrap().1;
+        assert!((at8 - before) / (after - before) > 0.8, "only {at8} by 8 s");
     }
 
     #[test]
