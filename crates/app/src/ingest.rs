@@ -121,6 +121,9 @@ pub struct Settings {
     aspect: AtomicU32,
     /// [`Framing::face_height`] as `f32` bits.
     face_height: AtomicU32,
+    /// What a frame hides of the slot at the left, top, right and bottom
+    /// (fractions), as `f32` bits.
+    covered: [AtomicU32; 4],
 }
 
 impl Default for Settings {
@@ -128,12 +131,16 @@ impl Default for Settings {
         Self {
             aspect: AtomicU32::new(1f32.to_bits()),
             face_height: AtomicU32::new(Framing::default().face_height.to_bits()),
+            covered: Default::default(),
         }
     }
 }
 
 impl Settings {
-    pub fn set(&self, aspect: f32, face_height: f32) {
+    pub fn set(&self, aspect: f32, face_height: f32, covered: [f32; 4]) {
+        for (to, v) in self.covered.iter().zip(covered) {
+            to.store(v.to_bits(), Ordering::Relaxed);
+        }
         self.aspect.store(aspect.to_bits(), Ordering::Relaxed);
         self.face_height
             .store(face_height.to_bits(), Ordering::Relaxed);
@@ -145,6 +152,10 @@ impl Settings {
 
     fn face_height(&self) -> f32 {
         f32::from_bits(self.face_height.load(Ordering::Relaxed))
+    }
+
+    fn covered(&self) -> [f32; 4] {
+        [0, 1, 2, 3].map(|i| f32::from_bits(self.covered[i].load(Ordering::Relaxed)))
     }
 }
 
@@ -827,7 +838,7 @@ fn update_crop(
     let aspect = ctx.settings.aspect().clamp(0.2, 5.0);
     let crop = if let Some(region) = ctx.person.fixed() {
         follow.shown = true;
-        fixed_crop(region, aspect, frame_aspect)
+        fixed_crop(region, aspect, frame_aspect, ctx.settings.covered())
     } else {
         // Feed any new detection to the tracker.
         let latest = face.and_then(|fw| fw.result.lock().ok().and_then(|r| r.clone()));
@@ -845,7 +856,8 @@ fn update_crop(
             follow.tracker.snap();
         }
         follow.shown = shown;
-        follow.tracker.framing.face_height = ctx.settings.face_height();
+        follow.tracker.framing =
+            Framing::within(ctx.settings.face_height(), ctx.settings.covered());
         follow.tracker.crop(aspect, frame_aspect, t)
     };
     follow.crop = crop;
@@ -854,10 +866,14 @@ fn update_crop(
 
 /// The crop of the slot's shape (`aspect`, w / h in pixels) that holds all of
 /// `region`, centred on it and kept inside the frame (`frame_aspect`).
-fn fixed_crop(region: Rect, aspect: f32, frame_aspect: f32) -> Rect {
+/// `covered` of the slot (left, top, right, bottom) is hidden by a picture:
+/// the region goes in the rest.
+fn fixed_crop(region: Rect, aspect: f32, frame_aspect: f32, covered: [f32; 4]) -> Rect {
+    let [l, t, r, b] = covered;
+    let (across, down) = ((1.0 - l - r).max(0.2), (1.0 - t - b).max(0.2));
     // Normalized width per normalized height for this pixel shape.
     let k = aspect / frame_aspect.max(0.01);
-    let mut h = region.h.max(region.w / k);
+    let mut h = (region.h / down).max(region.w / k / across);
     let mut w = h * k;
     if w > 1.0 {
         w = 1.0;
@@ -868,6 +884,7 @@ fn fixed_crop(region: Rect, aspect: f32, frame_aspect: f32) -> Rect {
         w = h * k;
     }
     let (cx, cy) = region.center();
+    let (cx, cy) = (cx + (r - l) / 2.0 * w, cy + (b - t) / 2.0 * h);
     Rect {
         x: (cx - w / 2.0).clamp(0.0, 1.0 - w),
         y: (cy - h / 2.0).clamp(0.0, 1.0 - h),
@@ -1004,9 +1021,12 @@ mod tests {
             w: 0.1,
             h: 0.4,
         };
-        let c = fixed_crop(region, 1.0, 16.0 / 9.0);
+        let c = fixed_crop(region, 1.0, 16.0 / 9.0, [0.0; 4]);
         assert!(near(c.h, 0.4) && near(c.w, 0.4 * 9.0 / 16.0), "{c:?}");
         assert!(near(c.x + c.w / 2.0, 0.8), "centred on the box");
+        // With a fifth hidden at the top, it fits into and sits in the rest.
+        let c = fixed_crop(region, 1.0, 16.0 / 9.0, [0.0, 0.2, 0.0, 0.0]);
+        assert!(near(c.h, 0.5) && near(c.y, 0.4), "{c:?}");
         // A wide box decides by its width, and the crop stays in the frame.
         let wide = Rect {
             x: 0.8,
@@ -1014,7 +1034,7 @@ mod tests {
             w: 0.2,
             h: 0.05,
         };
-        let c = fixed_crop(wide, 1.0, 16.0 / 9.0);
+        let c = fixed_crop(wide, 1.0, 16.0 / 9.0, [0.0; 4]);
         assert!(near(c.w, 0.2) && near(c.h, 0.2 * 16.0 / 9.0), "{c:?}");
         assert!(c.x + c.w <= 1.0 + 1e-6 && c.y + c.h <= 1.0 + 1e-6);
     }

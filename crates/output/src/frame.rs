@@ -2,7 +2,7 @@
 //! once, when it is loaded: how thick its border is, and where the video must
 //! not show (outside the border), whatever the picture looks like.
 
-use crewcam_layout::{FrameEdges, Side};
+use crewcam_layout::{FrameEdges, FrameInfo, Side};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ struct FrameData {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
-    edges: FrameEdges,
+    info: FrameInfo,
     mask: Option<Mask>,
 }
 
@@ -32,19 +32,25 @@ pub struct Mask {
 
 impl Frame {
     /// `rgba`: `width`×`height` pixels, straight (not premultiplied) alpha.
-    /// Empty margins are cut off, so the border reaches the slot's edges.
-    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+    /// Haze left in the see-through parts is cleaned off, and empty margins are
+    /// cut off, so the border reaches the slot's edges.
+    pub fn new(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Self> {
         let (w, h) = (width as usize, height as usize);
         if w == 0 || h == 0 || rgba.len() != w * h * 4 {
             return None;
         }
+        clean(&mut rgba);
         let (w, h, rgba) = trim(w, h, rgba);
-        let (edges, mask) = examine(&Map::new(w, h, &rgba));
+        let (edges, clear, mask) = examine(&Map::new(w, h, &rgba));
         Some(Self(Arc::new(FrameData {
             width: w as u32,
             height: h as u32,
             rgba,
-            edges,
+            info: FrameInfo {
+                edges,
+                clear,
+                ratio: w as f32 / h as f32,
+            },
             mask,
         })))
     }
@@ -63,7 +69,11 @@ impl Frame {
 
     /// How thick the border is on each side; zero without a clear middle.
     pub fn edges(&self) -> FrameEdges {
-        self.0.edges
+        self.0.info.edges
+    }
+
+    pub fn info(&self) -> FrameInfo {
+        self.0.info
     }
 
     /// `None` when the video may show everywhere under the frame.
@@ -81,6 +91,22 @@ impl PartialEq for Frame {
 impl std::fmt::Debug for Frame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Frame({}x{})", self.0.width, self.0.height)
+    }
+}
+
+/// Image AIs leave a faint film where they cut the background out, and make
+/// solid parts not quite solid: pulls both ends of the alpha to where they
+/// should be, and everything between along.
+fn clean(rgba: &mut [u8]) {
+    const CLEAR: f32 = 24.0;
+    const SOLID: f32 = 245.0;
+    let levels: [u8; 256] = std::array::from_fn(|a| {
+        ((a as f32 - CLEAR) / (SOLID - CLEAR) * 255.0)
+            .clamp(0.0, 255.0)
+            .round() as u8
+    });
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p[3] = levels[p[3] as usize];
     }
 }
 
@@ -274,12 +300,13 @@ impl Map {
     }
 }
 
-fn examine(map: &Map) -> (FrameEdges, Option<Mask>) {
+/// The border, the border with its ornaments, and the mask.
+fn examine(map: &Map) -> (FrameEdges, FrameEdges, Option<Mask>) {
     let Some((mut hidden, solid)) = map.outside() else {
-        return (FrameEdges::default(), None);
+        return (FrameEdges::default(), FrameEdges::default(), None);
     };
     let hole = map.flood(map.middle(), u32::MAX, |i| map.alpha[i] < 128 && !hidden[i]);
-    let edges = measure(map, &hole);
+    let (edges, ornate) = measure(map, &hole);
     // See-through parts of a name plate are not for the video either.
     let clear = |i: usize| {
         let (x, y) = (
@@ -302,7 +329,7 @@ fn examine(map: &Map) -> (FrameEdges, Option<Mask>) {
         }
     }
     if !hidden.contains(&true) {
-        return (edges, None);
+        return (edges, ornate, None);
     }
     // The cut goes along the middle of the border: each of its pixels sides
     // with whichever see-through part is nearer. Then neither scaling nor
@@ -329,13 +356,13 @@ fn examine(map: &Map) -> (FrameEdges, Option<Mask>) {
         height: map.h as u32,
         data,
     };
-    (edges, Some(mask))
+    (edges, ornate, Some(mask))
 }
 
 /// How far `hole` stays from each side. Ornaments reaching into it do not
 /// count, nor do narrow notches out of it: the furthest tenth of its rows and
-/// columns decides.
-fn measure(map: &Map, hole: &[bool]) -> FrameEdges {
+/// columns decides. With them, the second result, it is the middle one.
+fn measure(map: &Map, hole: &[bool]) -> (FrameEdges, FrameEdges) {
     let (w, h) = (map.w, map.h);
     let (mut left, mut right, mut top, mut bottom) = (vec![], vec![], vec![], vec![]);
     for y in 0..h {
@@ -352,16 +379,22 @@ fn measure(map: &Map, hole: &[bool]) -> FrameEdges {
             bottom.push(h - 1 - b);
         }
     }
-    let share = |mut v: Vec<usize>, len: usize| {
+    for v in [&mut left, &mut right, &mut top, &mut bottom] {
         v.sort_unstable();
-        v.get(v.len() / 10).map_or(0.0, |&d| d as f32 / len as f32)
-    };
-    FrameEdges {
-        left: share(left, w),
-        top: share(top, h),
-        right: share(right, w),
-        bottom: share(bottom, h),
     }
+    let at = |tenths: usize| {
+        let share = |v: &[usize], len: usize| {
+            v.get(v.len() * tenths / 10)
+                .map_or(0.0, |&d| d as f32 / len as f32)
+        };
+        FrameEdges {
+            left: share(&left, w),
+            top: share(&top, h),
+            right: share(&right, w),
+            bottom: share(&bottom, h),
+        }
+    };
+    (at(1), at(5))
 }
 
 #[cfg(test)]
@@ -508,6 +541,20 @@ mod tests {
         assert!(e.has_plate(Side::Bottom) && !e.has_plate(Side::Top));
         assert_eq!(mask_at(&f, 0.5, 0.5), 255);
         assert_eq!(mask_at(&f, 0.5, 0.9), 0, "no video in the plate");
+    }
+
+    #[test]
+    fn haze_is_cleaned_off_and_ornaments_measured() {
+        // Garlands 40 px deep over most of the top; a film over the window.
+        let f = picture(200, 200, |x, y| match depth(x, y, 200, 200) {
+            0..10 => 252,
+            _ if y < 40 && (30..170).contains(&x) => 252,
+            _ => 20,
+        });
+        let alpha = |x: usize, y: usize| f.rgba()[(y * 200 + x) * 4 + 3];
+        assert_eq!((alpha(100, 100), alpha(2, 100)), (0, 255));
+        assert!(near(f.info().edges.top, 0.05) && near(f.info().clear.top, 0.2));
+        assert!(near(f.info().clear.left, 0.05));
     }
 
     #[test]

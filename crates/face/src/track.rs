@@ -26,7 +26,9 @@ use std::collections::VecDeque;
 pub struct Framing {
     /// Face box height as a fraction of the crop height (bigger = tighter).
     pub face_height: f32,
-    /// Face center position from the crop top, as a fraction of crop height.
+    /// Face center position from the crop's left and top, as a fraction of its
+    /// width and height.
+    pub face_x: f32,
     pub face_y: f32,
     /// Smallest crop height as a fraction of the frame height. Limits zoom
     /// so a small webcam face is not blown up into a blur.
@@ -37,8 +39,25 @@ impl Default for Framing {
     fn default() -> Self {
         Self {
             face_height: 0.36,
+            face_x: 0.5,
             face_y: 0.42,
             min_crop: 0.14,
+        }
+    }
+}
+
+impl Framing {
+    /// The default framing with faces `face_height` tall, moved into what is
+    /// left visible of the crop with `covered` hidden on each side: left, top,
+    /// right and bottom, as fractions of the crop's width and height.
+    pub fn within(face_height: f32, [l, t, r, b]: [f32; 4]) -> Self {
+        let base = Self::default();
+        let (w, h) = ((1.0 - l - r).max(0.2), (1.0 - t - b).max(0.2));
+        Self {
+            face_height: face_height * w.min(h),
+            face_x: l + base.face_x * w,
+            face_y: t + base.face_y * h,
+            ..base
         }
     }
 }
@@ -249,8 +268,9 @@ impl Tracker {
                 let fr = &self.framing;
                 let h = height.unwrap_or_else(|| self.crop_height(f.face.h, max_h));
                 let (cx, fcy) = f.face.center();
-                // Face center sits `face_y` down from the top.
-                let cy = fcy - fr.face_y * h + h / 2.0;
+                // Face center sits `face_x`, `face_y` from the top left.
+                let cx = cx + (0.5 - fr.face_x) * h * out_aspect;
+                let cy = fcy + (0.5 - fr.face_y) * h;
                 place(cx, cy, h, out_aspect, frame_aspect)
             }
             None => place(
@@ -337,6 +357,30 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_covered_side_moves_the_face_into_view() {
+        let face = Rect {
+            x: 0.45,
+            y: 0.45,
+            w: 0.05,
+            h: 0.1,
+        };
+        let place = |covered| {
+            let mut t = Tracker::new(Framing::within(0.4, covered));
+            t.update(&[face], 16.0 / 9.0, 0.0);
+            let c = t.crop(1.0, 16.0 / 9.0, 0.0);
+            let (x, y) = face.center();
+            ((x - c.x) / c.w, (y - c.y) / c.h, face.h / c.h)
+        };
+        let (x, y, h) = place([0.0; 4]);
+        assert!((x - 0.5).abs() < 0.01 && (y - 0.42).abs() < 0.01 && (h - 0.4).abs() < 0.01);
+        // Covered at the top and right: down, to the left, and smaller.
+        let (x, y, h) = place([0.0, 0.2, 0.1, 0.0]);
+        assert!((x - 0.45).abs() < 0.01, "{x}");
+        assert!((y - (0.2 + 0.42 * 0.8)).abs() < 0.01, "{y}");
+        assert!((h - 0.32).abs() < 0.01, "{h}");
+    }
 
     const WIDE: f32 = 16.0 / 9.0;
 

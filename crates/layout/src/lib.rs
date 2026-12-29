@@ -385,13 +385,36 @@ impl FrameEdges {
     }
 }
 
+/// What the layout needs to know about a frame picture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameInfo {
+    /// The border itself.
+    pub edges: FrameEdges,
+    /// The border with what typically hangs from it into the window: the rest
+    /// is where a face can be seen.
+    pub clear: FrameEdges,
+    /// Width over height of the picture.
+    pub ratio: f32,
+}
+
+impl From<FrameEdges> for FrameInfo {
+    /// A square picture without ornaments.
+    fn from(edges: FrameEdges) -> Self {
+        Self {
+            edges,
+            clear: edges,
+            ratio: 1.0,
+        }
+    }
+}
+
 /// What the slots have to make room for besides the video.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Around {
     /// Width of the widest name (see [`name_width`]).
     pub name_width: f32,
     /// The frame laid over the slots, if any.
-    pub frame: Option<FrameEdges>,
+    pub frame: Option<FrameInfo>,
 }
 
 /// Where one broadcast goes.
@@ -424,6 +447,12 @@ pub struct Placement {
     /// Column and row (0 start, 1 middle, 2 end) of names in [`Slot::name`].
     pub align: (u8, u8),
     pub split: Option<Split>,
+    /// How much of the video the frame covers on each side, as a share of the
+    /// video's width or height; faces are framed in the rest.
+    pub covered: FrameEdges,
+    /// How far the frame is stretched out of its own proportions: 1 for not at
+    /// all, 2 for twice as wide or tall as drawn.
+    pub stretch: f32,
 }
 
 /// Roughly how wide `name` is in bold text of `px`; rather too wide than cut.
@@ -440,16 +469,23 @@ pub fn name_width(name: &str, px: f32) -> f32 {
     (em * px).ceil()
 }
 
-/// A slot's proportions: the video, and the strip for a name outside it. The
-/// strip is `fixed` pixels plus `share` of the whole card (the border under
-/// or around the name grows with the card).
+/// A slot's proportions: the video, and the strip for a name outside it.
 #[derive(Clone, Copy)]
 struct Card {
     /// Width over height of the video.
     ratio: f32,
     side: Option<Side>,
-    fixed: f32,
-    share: f32,
+    strip: Strip,
+}
+
+#[derive(Clone, Copy)]
+enum Strip {
+    /// `fixed` pixels plus `share` of the whole card: the border around the
+    /// name grows with the card.
+    Open { fixed: f32, share: f32 },
+    /// The frame's own name plate: `fixed` pixels plus `per` of the video's
+    /// width, but at least `least` of it, so a plate is not squashed.
+    Plate { fixed: f32, per: f32, least: f32 },
 }
 
 impl Card {
@@ -460,7 +496,10 @@ impl Card {
     /// Size of the card around a video `w` wide.
     fn size(&self, w: f32) -> (f32, f32) {
         let h = w / self.ratio;
-        let grow = |len: f32| (len + self.fixed) / (1.0 - self.share);
+        let grow = |len: f32| match self.strip {
+            Strip::Open { fixed, share } => (len + fixed) / (1.0 - share),
+            Strip::Plate { fixed, per, least } => len + (fixed + per * w).max(least * w),
+        };
         if self.is_vertical() {
             (w, grow(h))
         } else {
@@ -470,13 +509,28 @@ impl Card {
 
     /// Widest video whose card fits `max_w`×`max_h`.
     fn fit(&self, max_w: f32, max_h: f32) -> f32 {
-        let shrink = |len: f32| len * (1.0 - self.share) - self.fixed;
+        // `per_w`: length of the video along the strip's side per width.
+        let shrink = |len: f32, per_w: f32| match self.strip {
+            Strip::Open { fixed, share } => (len * (1.0 - share) - fixed) / per_w,
+            Strip::Plate { fixed, per, least } => {
+                ((len - fixed) / (per_w + per)).min(len / (per_w + least))
+            }
+        };
         let w = if self.is_vertical() {
-            max_w.min(shrink(max_h) * self.ratio)
+            max_w.min(shrink(max_h, 1.0 / self.ratio))
         } else {
-            shrink(max_w).min(max_h * self.ratio)
+            shrink(max_w, 1.0).min(max_h * self.ratio)
         };
         w.max(1.0)
+    }
+}
+
+/// `a` and `b` as a factor of at least 1, whichever is bigger.
+fn off_by(a: f32, b: f32) -> f32 {
+    if a > 0.0 && b > 0.0 {
+        (a / b).max(b / a)
+    } else {
+        1.0
     }
 }
 
@@ -489,7 +543,8 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
     let line = layout.name_px * LINE;
     let name_gap = layout.name_gap.max(0.0);
     let side = layout.name_strip();
-    let edges = around.frame.unwrap_or_default();
+    let frame = around.frame.unwrap_or(FrameEdges::default().into());
+    let edges = frame.edges;
     let plate = side.is_some_and(|s| edges.has_plate(s));
     // A ring stretched over a circle and a name would no longer be round.
     let wraps = around.frame.is_some() && (layout.shape == SlotShape::Rect || plate);
@@ -498,8 +553,10 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
         None => Card {
             ratio,
             side,
-            fixed: 0.0,
-            share: 0.0,
+            strip: Strip::Open {
+                fixed: 0.0,
+                share: 0.0,
+            },
         },
         Some(s) => {
             let text = if s.is_vertical() {
@@ -507,18 +564,35 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
             } else {
                 around.name_width.clamp(line, NAME_MAX_WIDTH)
             };
-            let (gaps, share) = match (wraps, plate) {
-                // The plate has a border of its own on both of its sides.
-                (true, true) => (2.0, 2.0 * edges.at(s.opposite())),
-                (true, false) => (2.0, edges.at(s)),
-                (false, _) => (1.0, 0.0),
+            let strip = if plate {
+                // The plate keeps the picture's proportions, within reason:
+                // it has to hold the text, its distance on both sides and a
+                // border as thin as the thinnest one. In picture heights:
+                let rim = [Side::Left, Side::Top, Side::Right, Side::Bottom]
+                    .into_iter()
+                    .filter(|&b| b != s)
+                    .map(|b| edges.at(b) * if b.is_vertical() { 1.0 } else { frame.ratio })
+                    .fold(f32::MAX, f32::min);
+                let drawn = edges.at(s) * if s.is_vertical() { 1.0 } else { frame.ratio };
+                // Pixels per picture height for each pixel of video width.
+                let scale = 1.0 / if s.is_vertical() { frame.ratio } else { ratio };
+                Strip::Plate {
+                    fixed: text + 2.0 * name_gap,
+                    per: 2.0 * rim * scale,
+                    least: 0.8 * drawn * scale,
+                }
+            } else if wraps {
+                Strip::Open {
+                    fixed: text + 2.0 * name_gap,
+                    share: edges.at(s).clamp(0.0, 0.5),
+                }
+            } else {
+                Strip::Open {
+                    fixed: text + name_gap,
+                    share: 0.0,
+                }
             };
-            Card {
-                ratio,
-                side,
-                fixed: text + gaps * name_gap,
-                share: share.clamp(0.0, 0.5),
-            }
+            Card { ratio, side, strip }
         }
     };
 
@@ -634,10 +708,64 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
             to,
         }
     });
+    let drawn = |across: f32, down: f32| across * frame.ratio / down.max(0.01);
+    let mut covered = FrameEdges::default();
+    let mut stretch = 1.0;
+    if around.frame.is_some() {
+        // A ring's opening is round: how far it is from the sides in the
+        // middle counts, not on the whole.
+        let clear = match layout.shape {
+            SlotShape::Rect => frame.clear,
+            SlotShape::Circle => edges,
+        };
+        // The part of the picture over the video, and its size on the canvas.
+        let (mut part, mut size) = ((1.0, 1.0), (video_w, video_h));
+        match side.filter(|_| wraps) {
+            Some(s) if plate => {
+                let left = 1.0 - edges.at(s);
+                part = if s.is_vertical() {
+                    (1.0, left)
+                } else {
+                    (left, 1.0)
+                };
+                let name = if s.is_vertical() {
+                    off_by((card_h - video_h) / card_w, 1.0 / drawn(1.0, edges.at(s)))
+                } else {
+                    off_by((card_w - video_w) / card_h, drawn(edges.at(s), 1.0))
+                };
+                stretch = name;
+            }
+            Some(_) => size = (card_w, card_h),
+            None => {}
+        }
+        stretch = off_by(size.0 / size.1, drawn(part.0, part.1)).max(stretch);
+        let over = |b: Side| {
+            let (part, size, video) = if b.is_vertical() {
+                (part.1, size.1, video_h)
+            } else {
+                (part.0, size.0, video_w)
+            };
+            let share = match side.filter(|_| wraps) {
+                // Towards the name only what pokes out of the plate counts.
+                Some(s) if s == b && plate => clear.at(b) - edges.at(b),
+                Some(s) if s == b => 0.0,
+                _ => clear.at(b),
+            };
+            (share / part * size / video).clamp(0.0, 0.3)
+        };
+        covered = FrameEdges {
+            left: over(Side::Left),
+            top: over(Side::Top),
+            right: over(Side::Right),
+            bottom: over(Side::Bottom),
+        };
+    }
     Placement {
         slots,
         align,
         split,
+        covered,
+        stretch,
     }
 }
 
@@ -945,7 +1073,7 @@ mod tests {
             let l = outside(pos, LayoutKind::Bottom);
             let around = Around {
                 name_width: 80.0,
-                frame: Some(PLAIN),
+                frame: Some(PLAIN.into()),
             };
             let p = arrange(&l, 2, &around);
             let s = &p.slots[0];
@@ -968,7 +1096,7 @@ mod tests {
         let l = outside(NamePos::Bottom, LayoutKind::Bottom);
         let around = Around {
             name_width: 80.0,
-            frame: Some(PLATE),
+            frame: Some(PLATE.into()),
         };
         let p = arrange(&l, 2, &around);
         let (s, split) = (&p.slots[0], p.split.unwrap());
@@ -983,6 +1111,74 @@ mod tests {
         assert!(arrange(&l, 2, &around).split.is_none());
     }
 
+    /// A picture as an image AI draws them: a lot hangs from the top.
+    const DRAWN: FrameInfo = FrameInfo {
+        edges: FrameEdges {
+            left: 0.045,
+            top: 0.08,
+            right: 0.045,
+            bottom: 0.2,
+        },
+        clear: FrameEdges {
+            left: 0.05,
+            top: 0.12,
+            right: 0.05,
+            bottom: 0.21,
+        },
+        ratio: 0.79,
+    };
+
+    #[test]
+    fn a_plate_keeps_its_proportions() {
+        for (size, px, gap) in [(120.0, 18.0, 0.0), (300.0, 24.0, 6.0), (400.0, 18.0, 0.0)] {
+            let l = SlotLayout {
+                slot_size: size,
+                name_px: px,
+                name_gap: gap,
+                ..outside(NamePos::Bottom, LayoutKind::Left)
+            };
+            let around = Around {
+                name_width: 0.0,
+                frame: Some(DRAWN),
+            };
+            let p = arrange(&l, 3, &around);
+            assert!(p.stretch < 1.3, "{size} {px}: {}", p.stretch);
+            assert!(p.slots[0].name.h > px, "room for the text");
+        }
+        // Text too big for the plate still gets its room.
+        let l = SlotLayout {
+            name_px: 80.0,
+            ..outside(NamePos::Bottom, LayoutKind::Left)
+        };
+        let around = Around {
+            name_width: 0.0,
+            frame: Some(DRAWN),
+        };
+        let p = arrange(&l, 2, &around);
+        assert!(p.stretch > 1.5 && p.slots[0].name.h > 100.0);
+    }
+
+    #[test]
+    fn faces_are_framed_where_the_frame_leaves_them_visible() {
+        let around = Around {
+            name_width: 0.0,
+            frame: Some(DRAWN),
+        };
+        let mut l = outside(NamePos::Bottom, LayoutKind::Left);
+        let c = arrange(&l, 1, &around).covered;
+        assert!((c.top - 0.12 / 0.8).abs() < 1e-4);
+        assert!((c.left - 0.05).abs() < 1e-4);
+        assert!(c.bottom < 0.02, "the plate is below the video");
+        // Without room for the name, the plate covers the video.
+        l.name_side = NameSide::Inside;
+        let c = arrange(&l, 1, &around).covered;
+        assert!((c.top - 0.12).abs() < 1e-4 && (c.bottom - 0.21).abs() < 1e-4);
+        assert_eq!(
+            arrange(&l, 1, &Around::default()).covered,
+            FrameEdges::default()
+        );
+    }
+
     #[test]
     fn a_ring_stays_round_unless_it_has_a_plate() {
         let mut l = outside(NamePos::Bottom, LayoutKind::Bottom);
@@ -993,7 +1189,7 @@ mod tests {
                 2,
                 &Around {
                     name_width: 80.0,
-                    frame: Some(frame),
+                    frame: Some(FrameInfo::from(frame)),
                 },
             )
         };
@@ -1013,7 +1209,7 @@ mod tests {
         assert!((bare.video.bottom() - bare.name.bottom() - 10.0).abs() < EPS);
         let around = Around {
             name_width: 0.0,
-            frame: Some(PLAIN),
+            frame: Some(PLAIN.into()),
         };
         let framed = arrange(&l, 1, &around).slots[0];
         assert!((framed.name.x - framed.video.x - 20.0).abs() < EPS);
@@ -1028,7 +1224,7 @@ mod tests {
         for kind in LayoutKind::BOARD {
             for pos in NamePos::ALL {
                 for auto in [true, false] {
-                    for frame in [None, Some(PLAIN), Some(PLATE)] {
+                    for frame in [None, Some(PLAIN.into()), Some(PLATE.into())] {
                         for (count, px) in [(1, 24.0), (5, 60.0), (12, 24.0)] {
                             let l = SlotLayout {
                                 auto_size: auto,

@@ -733,7 +733,7 @@ impl Render for Editor {
                     .gap(px(BODY_PAD))
                     .p(px(BODY_PAD))
                     .child(self.source_panel(&t, cx))
-                    .child(self.center(&t, preview, cx))
+                    .child(self.center(&t, preview, window.scale_factor(), cx))
                     .child(self.inspector(&t, cx)),
             )
             .relative()
@@ -1076,7 +1076,8 @@ impl Editor {
             .child(div().flex().flex_col().gap_1().children(rows))
     }
 
-    fn center(&self, t: &Theme, (pw, ph): (f32, f32), cx: &mut Context<Self>) -> Div {
+    /// `dots`: device pixels per pixel.
+    fn center(&self, t: &Theme, (pw, ph): (f32, f32), dots: f32, cx: &mut Context<Self>) -> Div {
         let layout = &self.layout;
         let circle = layout.shape == SlotShape::Circle;
         let scale = pw / CANVAS.0;
@@ -1217,7 +1218,11 @@ impl Editor {
         let frame: Vec<Arc<RenderImage>> = self
             .frame
             .iter()
-            .flat_map(|f| f.cover(t.is_dark).into_iter().chain([f.image.clone()]))
+            .flat_map(|f| {
+                let width = placed.slots.first().map_or(1.0, |p| p.frame.w);
+                let picture = f.image(width * scale * dots);
+                f.cover(t.is_dark).into_iter().chain([picture])
+            })
             .collect();
         let decor = air
             .iter()
@@ -1935,6 +1940,27 @@ impl Editor {
         )
     }
 
+    /// Why the frame in use may look off in these slots, if it may.
+    fn frame_warning(&self) -> Option<&'static str> {
+        self.frame.as_ref()?;
+        let display = order::sorted(&self.sources, self.sort);
+        let air = order::on_air(&display);
+        let names: Vec<&str> = air.iter().map(|s| s.name.as_str()).collect();
+        let placed = self.placement(&names);
+        let slot = placed.slots.first()?;
+        if placed.stretch > 1.35 {
+            Some(
+                "프레임 그림과 슬롯의 비율이 달라서 늘어나 보여요. 슬롯 비율·글자 크기·거리를 바꾸거나 「AI 생성 프롬프트」로 지금 비율에 맞게 만들어 보세요.",
+            )
+        } else if slot.video.w < crate::frame::SMALL {
+            Some(
+                "슬롯이 작아서 자잘한 장식이 뭉개져 보일 수 있어요. 슬롯 크기를 200px 이상으로 키우거나 단순한 프레임을 써 보세요.",
+            )
+        } else {
+            None
+        }
+    }
+
     /// What to know about the frame in use, given where names go.
     fn frame_note(&self) -> &'static str {
         let Some(f) = &self.frame else {
@@ -1999,7 +2025,7 @@ impl Editor {
                                 .rounded(px(6.0))
                                 .bg(rgb(t.fill))
                                 .child(
-                                    img(f.image.clone())
+                                    img(f.image(CONTROL_H * 2.0))
                                         .size_full()
                                         .object_fit(ObjectFit::Contain),
                                 ),
@@ -2042,7 +2068,19 @@ impl Editor {
                 .text_size(size::caption())
                 .text_color(rgb(t.warn))
                 .child("가운데가 투명하지 않아서 얼굴이 가려질 수 있어요. 가운데가 비어 있는 PNG를 써 주세요."),
-            _ => hint(t, self.frame_note()),
+            _ => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(hint(t, self.frame_note()))
+                .when_some(self.frame_warning(), |d, w| {
+                    d.child(
+                        div()
+                            .text_size(size::caption())
+                            .text_color(rgb(t.warn))
+                            .child(w),
+                    )
+                }),
         };
         div()
             .flex()

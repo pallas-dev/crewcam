@@ -22,8 +22,9 @@ pub struct LoadedFrame {
     /// The copy crewcam keeps.
     pub path: PathBuf,
     pub output: crewcam_output::Frame,
-    /// The same picture for the preview (BGRA, as GPUI wants).
-    pub image: Arc<RenderImage>,
+    /// The same picture for the preview, each half the size of the one before:
+    /// GPUI makes a mess of pictures drawn much smaller than they are.
+    images: Vec<Arc<RenderImage>>,
     /// The canvas colour (light, dark) where the video must not show outside
     /// the border; laid between the two in the preview.
     pub covers: Option<[Arc<RenderImage>; 2]>,
@@ -38,9 +39,18 @@ impl LoadedFrame {
         self.covers.as_ref().map(|c| c[dark as usize].clone())
     }
 
+    /// The picture to draw `width` device pixels wide.
+    pub fn image(&self, width: f32) -> Arc<RenderImage> {
+        let halvings = (self.output.width() as f32 / width.max(1.0)).log2().floor();
+        let i = (halvings.max(0.0) as usize).min(self.images.len() - 1);
+        self.images[i].clone()
+    }
+
     /// Everything drawn, to free it.
     pub fn images(self) -> impl Iterator<Item = Arc<RenderImage>> {
-        std::iter::once(self.image).chain(self.covers.into_iter().flatten())
+        self.images
+            .into_iter()
+            .chain(self.covers.into_iter().flatten())
     }
 
     /// File name to show.
@@ -134,11 +144,16 @@ fn decode(bytes: &[u8], path: PathBuf) -> Result<LoadedFrame, String> {
         let buffer = image::RgbaImage::from_raw(w, h, bgra).ok_or("그림 크기가 잘못됐어요")?;
         Ok::<_, String>(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
     };
+    let (mut w, mut h) = (output.width(), output.height());
     let mut bgra = output.rgba().to_vec();
     for p in bgra.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
-    let image = picture(output.width(), output.height(), bgra)?;
+    let mut images = vec![picture(w, h, bgra.clone())?];
+    while w.min(h) >= 64 {
+        (w, h, bgra) = halve(w, h, &bgra);
+        images.push(picture(w, h, bgra.clone())?);
+    }
     let covers = match output.mask() {
         None => None,
         Some(m) => {
@@ -153,7 +168,7 @@ fn decode(bytes: &[u8], path: PathBuf) -> Result<LoadedFrame, String> {
     Ok(LoadedFrame {
         path,
         output,
-        image,
+        images,
         covers,
         width,
         height,
@@ -161,14 +176,45 @@ fn decode(bytes: &[u8], path: PathBuf) -> Result<LoadedFrame, String> {
     })
 }
 
+/// Half the size, each pixel the average of four, see-through ones counting
+/// only for as much as they show.
+fn halve(w: u32, h: u32, pixels: &[u8]) -> (u32, u32, Vec<u8>) {
+    let (nw, nh) = (w / 2, h / 2);
+    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+    for y in 0..nh {
+        for x in 0..nw {
+            let mut sum = [0u32; 4];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let i = (((y * 2 + dy) * w + x * 2 + dx) * 4) as usize;
+                let a = pixels[i + 3] as u32;
+                for c in 0..3 {
+                    sum[c] += pixels[i + c] as u32 * a;
+                }
+                sum[3] += a;
+            }
+            let a = sum[3].max(1);
+            out.extend([
+                (sum[0] / a) as u8,
+                (sum[1] / a) as u8,
+                (sum[2] / a) as u8,
+                (sum[3] / 4) as u8,
+            ]);
+        }
+    }
+    (nw, nh, out)
+}
+
 /// Border thickness the prompt asks for, as a share of the canvas.
 const BORDER: f32 = 0.05;
+
+/// Slots narrower than this need simpler frames.
+pub const SMALL: f32 = 200.0;
 
 /// The rules every frame prompt carries, whatever the concept and settings.
 pub const GUIDE_LINES: [&str; 6] = [
     "Output a PNG with a real transparent background (alpha channel), not a checkerboard pattern and not a white or black fill.",
     "One closed, unbroken border, about 4-6% of the canvas thick; ornaments grow inward from it and may reach about 15% into the corners. Nothing sticks out past the border's outer line.",
-    "The video window is completely empty and transparent: no tint, no pattern, no sparkles floating in it.",
+    "The video window is completely empty and transparent: no tint, no haze, no glow, no sparkles. A face fills it, so nothing hangs down into it from the top: no pendants, garlands or bows over the head.",
     "Seen straight on, flat: no perspective, no mockup, no background scene, no shadow or glow outside the border.",
     "No text, letters, numbers, logos, watermarks, people or faces anywhere.",
     "Crisp, clean edges that still read when the frame is shown small (about 300 px).",
@@ -180,7 +226,8 @@ pub const GUIDE_LINES: [&str; 6] = [
 /// names (the widest `name_width`) go and how big they are.
 pub fn prompt(concept: &str, layout: &SlotLayout, count: usize, name_width: f32) -> String {
     let side = layout.name_strip();
-    // What the slots will be like with the frame asked for here.
+    // What the slots will be like with the frame asked for here: the plate as
+    // big as the name needs, not as some picture has it.
     let mut edges = FrameEdges {
         left: BORDER,
         top: BORDER,
@@ -188,15 +235,15 @@ pub fn prompt(concept: &str, layout: &SlotLayout, count: usize, name_width: f32)
         bottom: BORDER,
     };
     match side {
-        Some(Side::Left) => edges.left = 0.2,
-        Some(Side::Top) => edges.top = 0.2,
-        Some(Side::Right) => edges.right = 0.2,
-        Some(Side::Bottom) => edges.bottom = 0.2,
+        Some(Side::Left) => edges.left = 0.11,
+        Some(Side::Top) => edges.top = 0.11,
+        Some(Side::Right) => edges.right = 0.11,
+        Some(Side::Bottom) => edges.bottom = 0.11,
         None => {}
     }
     let around = Around {
         name_width,
-        frame: Some(edges),
+        frame: Some(edges.into()),
     };
     let slot = arrange(layout, count.max(1), &around).slots[0];
     let (w, h) = (slot.card.w, slot.card.h);
@@ -299,6 +346,12 @@ pub fn prompt(concept: &str, layout: &SlotLayout, count: usize, name_width: f32)
             ));
         }
     }
+    if w < SMALL {
+        out.push_str(&format!(
+            "- It is shown tiny, only {w:.0} px wide: use few, big, simple shapes with strong contrast. A plain border with one bold motif in two corners is enough. \
+             No beads, thin ribbons, small stars or fine texture: they turn into noise.\n"
+        ));
+    }
     out.push_str("\nRules:\n");
     for line in GUIDE_LINES {
         out.push_str("- ");
@@ -372,17 +425,24 @@ mod tests {
             })
         };
         let p = prompt("", &below(24.0, 12.0), 3, 0.0);
-        // (300 + 31.2 + 24) / 0.9 = 394.7 px tall, 24% of it for the name.
-        assert!(p.contains("300x395 px") && p.contains("(portrait)"), "{p}");
+        // 31.2 + 24 px and two 15 px borders for the name: 22% of 385 px.
+        assert!(p.contains("300x385 px") && p.contains("(portrait)"), "{p}");
         assert!(
-            p.contains("Name plate: the bottom 24% of the height"),
+            p.contains("Name plate: the bottom 22% of the height"),
             "{p}"
         );
         assert!(p.contains("about 24 px tall") && p.contains("#FFFFFF"));
         assert!(p.contains("in a dark color"));
         // Bigger letters or gaps make a taller plate.
-        assert!(prompt("", &below(48.0, 12.0), 3, 0.0).contains("the bottom 30%"));
+        assert!(prompt("", &below(48.0, 12.0), 3, 0.0).contains("the bottom 28%"));
         assert_ne!(p, prompt("", &below(24.0, 20.0), 3, 0.0));
+        // Small slots ask for a simpler picture.
+        assert!(!p.contains("shown tiny"));
+        let tiny = SlotLayout {
+            slot_size: 120.0,
+            ..below(18.0, 0.0)
+        };
+        assert!(prompt("", &tiny, 3, 0.0).contains("only 120 px wide"));
 
         let mut l = below(24.0, 12.0);
         l.name_pos = NamePos::Right;
@@ -440,7 +500,7 @@ mod tests {
         let a = import(&src.join("a.png"), &kept).unwrap();
         assert_eq!((a.width, a.height), (4, 2));
         assert_eq!(a.path, kept.join("a.png"));
-        assert_eq!(&a.output.rgba()[..4], &[255, 0, 0, 128]);
+        assert_eq!(&a.output.rgba()[..3], &[255, 0, 0]);
 
         let b = import(&src.join("b.PNG"), &kept).unwrap();
         assert_eq!(b.name(), "b.PNG");
@@ -484,5 +544,12 @@ mod tests {
     fn big_frames_are_scaled_down() {
         let f = decode(&png(4096, 1024), PathBuf::from("big.png")).unwrap();
         assert_eq!((f.width, f.height), (2048, 512));
+        // Drawn from the size next above what is asked for.
+        let width = |w| f.image(w).size(0).width.0;
+        assert_eq!(
+            (width(3000.0), width(600.0), width(500.0)),
+            (2048, 1024, 512)
+        );
+        assert_eq!(width(1.0), 128);
     }
 }

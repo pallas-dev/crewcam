@@ -8,6 +8,8 @@
 //! `FRAME` names a PNG laid over every slot; `LABEL` set to any of `center`,
 //! `top`, `left`, `right`, `outside`, `black`, `big`, `thin` and `heavy` (e.g. `center,black`) and
 //! `FONT` (a family name) change where and how names are drawn.
+//! `SLOT`, `NAME_PX` and `NAME_GAP` set the slot width, the text size and its
+//! distance from the border in pixels.
 //!
 //! Two slots, placed as the app would, show a 4-colour NV12 frame (red, green, blue, white quadrants);
 //! the second slot crops only its top-left (red) quarter. With `black`, the
@@ -80,9 +82,13 @@ fn main() {
     });
     let circle = std::env::args().nth(2).as_deref() == Some("circle");
     let has = |word| label.contains(word);
+    let number = |key: &str, or: f32| {
+        let v = std::env::var(key).ok();
+        v.and_then(|v| v.parse().ok()).unwrap_or(or)
+    };
     let place = SlotLayout {
         auto_size: false,
-        slot_size: 400.0,
+        slot_size: number("SLOT", 400.0),
         shape: if circle {
             SlotShape::Circle
         } else {
@@ -100,7 +106,8 @@ fn main() {
         } else {
             NameSide::Inside
         },
-        name_px: if has("big") { 48.0 } else { 24.0 },
+        name_px: number("NAME_PX", if has("big") { 48.0 } else { 24.0 }),
+        name_gap: number("NAME_GAP", 12.0),
         ..SlotLayout::default()
     };
     let names = ["김민교.", "아주아주 긴 방송인 이름 테스트"];
@@ -109,7 +116,7 @@ fn main() {
             .iter()
             .map(|n| name_width(n, place.name_px))
             .fold(0.0, f32::max),
-        frame: overlay.as_ref().map(Frame::edges),
+        frame: overlay.as_ref().map(Frame::info),
     };
     let placed = arrange(&place, names.len(), &around);
     println!("{:?} {placed:?}", around.frame);

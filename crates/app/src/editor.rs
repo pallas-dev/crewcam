@@ -556,9 +556,17 @@ impl Editor {
     /// Starts receiving every visible live source and stops the rest.
     fn sync_ingest(&mut self, cx: &mut Context<Self>) {
         let aspect = self.layout.aspect();
+        let covered = {
+            let display = order::sorted(&self.sources, self.sort);
+            let air = order::on_air(&display);
+            let names: Vec<&str> = air.iter().map(|s| s.name.as_str()).collect();
+            self.placement(&names).covered
+        };
         self.ingest.settings.set(
             aspect.w as f32 / aspect.h.max(1) as f32,
             self.face_size.face_height(),
+            // Faces go where the frame leaves them visible.
+            [covered.left, covered.top, covered.right, covered.bottom],
         );
         let wanted: Vec<String> = if self.receive {
             self.sources
@@ -590,7 +598,7 @@ impl Editor {
     pub fn placement(&self, names: &[&str]) -> Placement {
         let around = Around {
             name_width: self.widest(names),
-            frame: self.frame.as_ref().map(|f| f.output.edges()),
+            frame: self.frame.as_ref().map(|f| f.output.info()),
         };
         arrange(&self.layout, names.len(), &around)
     }
