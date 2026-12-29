@@ -12,7 +12,7 @@ use crate::{
     update,
 };
 use crewcam_decode::PreviewFrame;
-use crewcam_face::Rect as FaceRect;
+use crewcam_face::{Ignore, Rect as FaceRect};
 use crewcam_layout::{
     Around, Aspect, CANVAS, GAP_RANGE, LayoutKind, NAME_GAP_RANGE, NAME_PX_RANGE, NameColor,
     NamePos, NameSide, NameWeight, NoFace, Placement, SLOT_SIZE_RANGE, SlotLayout, SlotShape,
@@ -245,6 +245,8 @@ pub struct Editor {
     pub receive: bool,
     pub face_size: FaceSize,
     pub sharpen: Sharpen,
+    /// Which faces not to switch to.
+    pub ignore: Ignore,
     /// Spout2 output switched on.
     pub spout: bool,
     /// What the Spout2 output last reported; `None` without a GPU device.
@@ -479,6 +481,10 @@ impl Editor {
             receive: saved.receive,
             face_size: saved.face_size,
             sharpen: saved.sharpen,
+            ignore: Ignore {
+                pop_ups: saved.ignore_pop_ups,
+                guests: saved.ignore_guests,
+            },
             spout: saved.spout,
             output_state: None,
             regions: saved.regions,
@@ -530,6 +536,8 @@ impl Editor {
             receive: self.receive,
             face_size: self.face_size,
             sharpen: self.sharpen,
+            ignore_pop_ups: self.ignore.pop_ups,
+            ignore_guests: self.ignore.guests,
             spout: self.spout,
             regions: self.regions.clone(),
             fixed: self.fixed.clone(),
@@ -567,6 +575,7 @@ impl Editor {
             self.face_size.face_height(),
             // Faces go where the frame leaves them visible.
             [covered.left, covered.top, covered.right, covered.bottom],
+            self.ignore,
         );
         let wanted: Vec<String> = if self.receive {
             self.sources
@@ -1113,6 +1122,11 @@ impl Editor {
 
     pub fn set_face_size(&mut self, size: FaceSize, cx: &mut Context<Self>) {
         self.face_size = size;
+        self.changed(cx);
+    }
+
+    pub fn set_ignore(&mut self, ignore: Ignore, cx: &mut Context<Self>) {
+        self.ignore = ignore;
         self.changed(cx);
     }
 

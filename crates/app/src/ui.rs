@@ -2276,6 +2276,41 @@ impl Editor {
                     }
                 },
             ))
+            .children(
+                [
+                    ("ignore-pop-ups", "영상풍선 얼굴 무시", self.ignore.pop_ups),
+                    ("ignore-guests", "합방 얼굴 무시", self.ignore.guests),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (key, label, now))| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(caption(t, label))
+                        .child(segmented(t).children([(true, "켜기"), (false, "끄기")].map(
+                            |(on, label)| {
+                                segment(t, (key, on as usize), None, label, now == on)
+                                    .flex_1()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut ignore = this.ignore;
+                                        if i == 0 {
+                                            ignore.pop_ups = on;
+                                        } else {
+                                            ignore.guests = on;
+                                        }
+                                        this.set_ignore(ignore, cx)
+                                    }))
+                            },
+                        )))
+                })
+                .collect::<Vec<_>>(),
+            )
+            .child(hint(
+                t,
+                "따라가던 사람이 안 보여도 갑자기 뜬 얼굴이나 화면에 같이 나온 사람으로 넘어가지 않아요. 처음에는 가장 큰 얼굴을 따라가니, 다른 사람이 잡히면 소스 줄의 얼굴 버튼으로 우선 구역을 정해 주세요.",
+            ))
     }
 
     /// Spout2 output in one line: (status, sending, failed).

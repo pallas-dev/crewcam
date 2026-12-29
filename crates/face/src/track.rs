@@ -5,7 +5,9 @@
 //! tracker:
 //!
 //! - follows **one** person: it keeps matching the face it already follows
-//!   and only switches after that face has been gone for a while;
+//!   and only switches after that face has been gone for a while
+//!   and, as [`Tracker::ignore`] asks, not to a face that merely popped up or
+//!   that shared the picture with the followed one;
 //! - frames that face head-and-shoulders at the slot's aspect ratio;
 //! - ignores small movements (dead zone) and eases into big ones, so the
 //!   crop does not wobble;
@@ -19,7 +21,7 @@
 //! Internally positions are in frame-height units (x in `0..aspect`, y in
 //! `0..1`) so that distances mean the same on both axes.
 
-use crate::Rect;
+use crate::{Rect, scene::Change};
 use std::collections::VecDeque;
 
 /// How a face is placed in the crop.
@@ -63,6 +65,45 @@ impl Framing {
     }
 }
 
+/// Faces not to switch to when the followed one is out of sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Ignore {
+    /// Those that just appeared, like a video donation playing on the stream,
+    /// until they have stayed for [`POP_UP`].
+    pub pop_ups: bool,
+    /// Those seen together with the followed face, so someone else: the others
+    /// in a collab.
+    pub guests: bool,
+}
+
+/// A face in a place it has not been before is a pop-up for this long (s).
+const POP_UP: f64 = 15.0;
+/// Someone seen together with the followed face takes over after all once
+/// seen this many times longer (and than this long, s): then the first pick
+/// was the passer-by.
+const OUTSEEN: f64 = 3.0;
+const BRIEFLY: f64 = 10.0;
+/// With [`Ignore::pop_ups`], a box this many times bigger or smaller than the
+/// followed face is something else on top of it.
+const SAME_SIZE: f32 = 2.5;
+/// The scene changed when this much of the picture did, all over and where
+/// the followed face was.
+const SCENE_CUT: f32 = 0.55;
+/// When this much changed around the followed face, and well beyond it (moving
+/// about changes up to a third there), something may have come
+/// up on top of it: then only a face this close to it (in face heights) and at
+/// most this many times bigger or smaller is it, or one a little further off
+/// that is as good as the same size: they may just have moved.
+const COVERED: f32 = 0.45;
+const COVERED_BEYOND: f32 = 0.4;
+const SAME_PLACE: f32 = 0.5;
+const SAME_FACE: f32 = 1.5;
+const MOVED_FACE: f32 = 1.3;
+/// Places remembered, and for how long after a face was last there (s).
+const SPOTS: usize = 32;
+const FORGET: f64 = 600.0;
+
+/// A detection this close
 /// A detection this close (in face heights) to the followed face is the same person.
 const MATCH_DISTANCE: f32 = 1.2;
 /// Keep following a missing face this long before switching to someone else (s).
@@ -95,8 +136,24 @@ const SIZE_SLOW: f64 = 1.0;
 /// the size this long, then holds again (s).
 const ZOOM_FOLLOW: f64 = 2.5;
 
+/// A place where a face is or was.
+#[derive(Debug, Clone)]
+struct Spot {
+    id: u64,
+    face: Rect,
+    /// How long a face was there in all (s).
+    seen: f64,
+    /// When it last appeared, and when it was last there.
+    since: f64,
+    last: f64,
+    /// Was there at the same time as the followed face.
+    guest: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Followed {
+    /// The [`Spot`] it is at.
+    spot: u64,
     /// Blended position, pooled size.
     face: Rect,
     last_seen: f64,
@@ -107,8 +164,9 @@ struct Followed {
 }
 
 impl Followed {
-    fn new(face: Rect, t: f64) -> Self {
+    fn new(face: Rect, spot: u64, t: f64) -> Self {
         Self {
+            spot,
             face,
             last_seen: t,
             sizes: VecDeque::from([(face.w, face.h)]),
@@ -148,7 +206,18 @@ pub struct Tracker {
     /// Crop to show while no face is framed (normalized, of the output's
     /// shape), instead of the whole frame.
     pub home: Option<Rect>,
+    pub ignore: Ignore,
     followed: Option<Followed>,
+    /// Every face seen lately, the followed one's included.
+    spots: Vec<Spot>,
+    next_spot: u64,
+    /// Who was followed before a pop-up that stayed took over.
+    before: Option<u64>,
+    /// When the scene last changed.
+    cut_at: Option<f64>,
+    /// The picture changed where the followed face was, which has not been
+    /// seen in its place since.
+    covered: bool,
     /// Crop the view is easing towards.
     goal: Option<Rect>,
     /// Crop shown right now.
@@ -170,6 +239,29 @@ fn trimmed_mean(values: impl Iterator<Item = f32>) -> f32 {
     }
     let kept = &v[SIZE_TRIM..v.len() - SIZE_TRIM];
     kept.iter().sum::<f32>() / kept.len().max(1) as f32
+}
+
+/// From the centre of `r` to a point.
+fn distance(r: &Rect, (x, y): (f32, f32)) -> f32 {
+    let (cx, cy) = r.center();
+    ((cx - x).powi(2) + (cy - y).powi(2)).sqrt()
+}
+
+/// Whether `f` can be the face last seen as `was`; `covered` when something may
+/// have come up on top of it since.
+fn same_face(f: &Rect, was: &Rect, covered: bool) -> bool {
+    let d = distance(f, was.center()) / was.h.max(0.02);
+    let size = |most| same_size(f.h, was.h, most);
+    if covered {
+        (d <= SAME_PLACE && size(SAME_FACE)) || (d <= MATCH_DISTANCE && size(MOVED_FACE))
+    } else {
+        d <= MATCH_DISTANCE && size(SAME_SIZE)
+    }
+}
+
+/// Whether neither of two face heights is over `most` times the other.
+fn same_size(a: f32, b: f32, most: f32) -> bool {
+    (1.0 / most..=most).contains(&(a / b.max(1e-3)))
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -223,30 +315,203 @@ impl Tracker {
     /// (seconds) from a frame `frame_aspect` = width / height.
     pub fn update(&mut self, faces: &[Rect], frame_aspect: f32, t: f64) {
         let faces: Vec<Rect> = faces.iter().map(|f| to_units(f, frame_aspect)).collect();
+        let at = self.see_spots(&faces, t);
+        let ignore = self.ignore;
+        let covered = ignore.pop_ups && self.covered;
         if let Some(followed) = &mut self.followed {
             let (fx, fy) = followed.face.center();
+            let near = followed.face.h.max(0.02) * SAME_PLACE;
             let reach = followed.face.h.max(0.02) * MATCH_DISTANCE;
+            let was = followed.face;
             let nearest = faces
                 .iter()
-                .map(|f| {
-                    let (x, y) = f.center();
-                    (f, ((x - fx).powi(2) + (y - fy).powi(2)).sqrt())
+                .zip(&at)
+                .filter(|(f, _)| !ignore.pop_ups || same_face(f, &was, covered))
+                .map(|(f, id)| (f, *id, distance(f, (fx, fy))))
+                .filter(|(_, id, d)| {
+                    // Not someone known to be next to the followed face.
+                    let guest = || self.spots.iter().any(|s| s.id == *id && s.guest);
+                    *d <= reach && !(ignore.guests && *d > near && guest())
                 })
-                .filter(|(_, d)| *d <= reach)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((f, _)) = nearest {
+                .min_by(|a, b| a.2.total_cmp(&b.2));
+            if let Some((f, id, _)) = nearest {
                 followed.see(f, t);
+                followed.spot = id;
+                self.covered = false;
+                for s in &mut self.spots {
+                    // A second box on the same face is no guest.
+                    let apart = distance(&s.face, f.center()) > near;
+                    s.guest = s.id != id && apart && (s.guest || s.last == t);
+                }
+                // Back to who was there before the pop-up.
+                if let Some(back) = self.before.and_then(|b| self.spot(b))
+                    && back.id != id
+                    && back.last == t
+                    && t - back.since >= 1.0
+                    && self.spot(id).is_none_or(|s| back.seen >= s.seen)
+                {
+                    let (face, spot) = (back.face, back.id);
+                    self.follow(face, spot, t);
+                }
                 return;
             }
             if t - followed.last_seen < KEEP_LOST {
                 return;
             }
         }
-        // Start following the biggest face.
-        if let Some(f) = faces.iter().max_by(|a, b| a.area().total_cmp(&b.area())) {
-            self.followed = Some(Followed::new(*f, t));
-            self.zoom_until = t + ZOOM_FOLLOW;
+
+        let Some((spot, last_seen)) = self.followed.as_ref().map(|f| (f.spot, f.last_seen)) else {
+            self.follow_biggest(&faces, &at, t);
+            return;
+        };
+        if self.cut_at.is_some_and(|c| c > last_seen) {
+            // Another scene: who was where no longer says anything.
+            if !faces.is_empty() {
+                self.spots.retain(|s| s.last == t);
+                for s in &mut self.spots {
+                    (s.seen, s.since, s.guest) = (0.0, t, false);
+                }
+                self.follow_biggest(&faces, &at, t);
+                self.before = None;
+            }
+            return;
         }
+        let lost_seen = self.spot(spot).map_or(0.0, |s| s.seen);
+        let allowed = |id: u64| {
+            self.spot(id).is_none_or(|s| {
+                let popped_up = ignore.pop_ups && t - s.since < POP_UP;
+                let guest = ignore.guests && s.guest && s.seen < OUTSEEN * lost_seen.max(BRIEFLY);
+                self.before == Some(id) || !(popped_up || guest)
+            })
+        };
+        let (faces, at): (Vec<Rect>, Vec<u64>) = faces
+            .iter()
+            .zip(&at)
+            .filter(|(_, id)| allowed(**id))
+            .map(|(f, id)| (*f, *id))
+            .unzip();
+        if self.follow_biggest(&faces, &at, t) {
+            self.before = Some(self.before.unwrap_or(spot))
+                .filter(|b| self.followed.as_ref().is_some_and(|f| f.spot != *b));
+        }
+    }
+
+    /// Notes what changed in the picture by time `t`; call before [`update`]
+    /// with the faces of the same frame.
+    ///
+    /// [`update`]: Tracker::update
+    pub fn see_change(&mut self, change: &Change, frame_aspect: f32, t: f64) {
+        let Some(f) = &self.followed else {
+            return;
+        };
+        // Around the face too: a game cutting to another view leaves the
+        // webcam in its corner alone.
+        let r = to_normalized(&f.face, frame_aspect);
+        let around = |times: f32| {
+            let (cx, cy) = r.center();
+            let (w, h) = (r.w * times, r.h * times);
+            change.within(Rect {
+                x: cx - w / 2.0,
+                y: cy - h / 2.0,
+                w,
+                h,
+            })
+        };
+        let there = around(2.0);
+        self.covered |= there >= COVERED && around(4.0) >= COVERED_BEYOND;
+        if there >= SCENE_CUT && change.within(Rect::FULL) >= SCENE_CUT {
+            self.cut_at = Some(t);
+        }
+    }
+
+    fn spot(&self, id: u64) -> Option<&Spot> {
+        self.spots.iter().find(|s| s.id == id)
+    }
+
+    /// Matches `faces` to the places known, adding new ones; returns the place
+    /// of each.
+    fn see_spots(&mut self, faces: &[Rect], t: f64) -> Vec<u64> {
+        self.spots.retain(|s| t - s.last < FORGET);
+        let hidden = self
+            .followed
+            .as_ref()
+            .filter(|_| self.ignore.pop_ups && self.covered)
+            .map(|f| f.spot);
+        let mut ids = Vec::with_capacity(faces.len());
+        for f in faces {
+            let near = self
+                .spots
+                .iter_mut()
+                .filter(|s| !ids.contains(&s.id))
+                .map(|s| (distance(f, s.face.center()), s))
+                .filter(|(_, s)| same_face(f, &s.face, hidden == Some(s.id)))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, s)) = near {
+                if t - s.last < KEEP_LOST {
+                    s.seen += t - s.last;
+                } else {
+                    s.since = t;
+                }
+                // The size eases, so one odd box does not make a new place.
+                let (w, h) = (lerp(s.face.w, f.w, 0.3), lerp(s.face.h, f.h, 0.3));
+                let (cx, cy) = f.center();
+                s.face = Rect {
+                    x: cx - w / 2.0,
+                    y: cy - h / 2.0,
+                    w,
+                    h,
+                };
+                s.last = t;
+                ids.push(s.id);
+                continue;
+            }
+            if self.spots.len() >= SPOTS {
+                // Make room: the briefest one that is not in the picture.
+                let kept = self.followed.as_ref().map(|f| f.spot);
+                let briefest = (0..self.spots.len())
+                    .filter(|&i| self.spots[i].last < t && Some(self.spots[i].id) != kept)
+                    .min_by(|&a, &b| self.spots[a].seen.total_cmp(&self.spots[b].seen));
+                if let Some(i) = briefest {
+                    self.spots.swap_remove(i);
+                }
+            }
+            self.next_spot += 1;
+            self.spots.push(Spot {
+                id: self.next_spot,
+                face: *f,
+                seen: 0.0,
+                since: t,
+                last: t,
+                guest: false,
+            });
+            ids.push(self.next_spot);
+        }
+        ids
+    }
+
+    fn follow(&mut self, face: Rect, spot: u64, t: f64) {
+        self.followed = Some(Followed::new(face, spot, t));
+        self.zoom_until = t + ZOOM_FOLLOW;
+        self.before = None;
+        self.covered = false;
+        for s in &mut self.spots {
+            s.guest = s.id != spot && s.last == t;
+        }
+    }
+
+    /// Starts following the biggest of `faces`, at the places `at`.
+    fn follow_biggest(&mut self, faces: &[Rect], at: &[u64], t: f64) -> bool {
+        let biggest = faces
+            .iter()
+            .zip(at)
+            .max_by(|a, b| a.0.area().total_cmp(&b.0.area()));
+        let Some((f, id)) = biggest else {
+            return false;
+        };
+        let before = self.before;
+        self.follow(*f, *id, t);
+        self.before = before;
+        true
     }
 
     /// Jumps straight to the next crop instead of easing there (e.g. when a
@@ -678,6 +943,156 @@ mod tests {
         // Gone for longer than KEEP_LOST: switch to who is there.
         t.update(&[big], WIDE, 2.0);
         assert!(t.followed.unwrap().face.center().0 > 0.5 * WIDE);
+    }
+
+    /// A streamer in the corner, and someone bigger elsewhere.
+    fn streamer() -> Rect {
+        face(0.85, 0.75, 0.15)
+    }
+    fn other() -> Rect {
+        face(0.35, 0.45, 0.3)
+    }
+
+    /// Feeds `faces` 4 times a second over `from..to`.
+    fn feed(tr: &mut Tracker, from: f64, to: f64, faces: &[Rect]) {
+        for i in 0..((to - from) * 4.0) as usize {
+            tr.update(faces, WIDE, from + i as f64 * 0.25);
+        }
+    }
+
+    fn on_streamer(tr: &Tracker) -> bool {
+        tr.followed.as_ref().unwrap().face.center().0 > 0.6 * WIDE
+    }
+
+    fn picky() -> Tracker {
+        Tracker {
+            ignore: Ignore {
+                pop_ups: true,
+                guests: true,
+            },
+            ..Tracker::default()
+        }
+    }
+
+    #[test]
+    fn a_guest_does_not_take_over_when_the_streamer_is_away() {
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 1.0, &[streamer()]);
+        feed(&mut tr, 1.0, 60.0, &[streamer(), other()]);
+        feed(&mut tr, 60.0, 120.0, &[other()]);
+        assert!(on_streamer(&tr) && !tr.has_face(119.0));
+        feed(&mut tr, 120.0, 121.0, &[streamer(), other()]);
+        assert!(on_streamer(&tr) && tr.has_face(121.0));
+        // Not asked to: the guest is followed.
+        let mut tr = Tracker::default();
+        feed(&mut tr, 0.0, 1.0, &[streamer()]);
+        feed(&mut tr, 1.0, 60.0, &[streamer(), other()]);
+        feed(&mut tr, 60.0, 64.0, &[other()]);
+        assert!(!on_streamer(&tr));
+    }
+
+    #[test]
+    fn a_pop_up_is_waited_out_and_left_again() {
+        let mut tr = picky();
+        tr.ignore.guests = false;
+        feed(&mut tr, 0.0, 30.0, &[streamer()]);
+        // It covers the streamer, for a short while.
+        feed(&mut tr, 30.0, 40.0, &[other()]);
+        assert!(on_streamer(&tr));
+        feed(&mut tr, 40.0, 50.0, &[streamer()]);
+        assert!(on_streamer(&tr));
+        // One that stays is followed, until the streamer is back.
+        feed(&mut tr, 50.0, 70.0, &[other()]);
+        assert!(!on_streamer(&tr));
+        feed(&mut tr, 70.0, 72.0, &[streamer(), other()]);
+        assert!(on_streamer(&tr));
+    }
+
+    #[test]
+    fn a_pop_up_on_top_of_the_streamer_is_not_the_streamer() {
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 30.0, &[streamer()]);
+        let on_top = face(0.8, 0.7, 0.45);
+        feed(&mut tr, 30.0, 40.0, &[on_top]);
+        assert!(!tr.has_face(39.0));
+    }
+
+    #[test]
+    fn someone_close_by_is_not_taken_for_the_streamer() {
+        // Two big avatars side by side, one face height apart.
+        let (host, guest) = (face(0.35, 0.5, 0.4), face(0.58, 0.45, 0.3));
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 20.0, &[host, guest]);
+        feed(&mut tr, 20.0, 40.0, &[guest]);
+        assert!(!tr.has_face(39.0));
+        // A pop-up over the streamer with a face almost where theirs was.
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 20.0, &[streamer()]);
+        let pop = face(0.79, 0.75, 0.1);
+        tr.see_change(&Change::of(face(0.8, 0.7, 0.5)), WIDE, 20.0);
+        feed(&mut tr, 20.0, 30.0, &[pop]);
+        assert!(!tr.has_face(29.0));
+        feed(&mut tr, 30.0, 31.0, &[streamer()]);
+        assert!(on_streamer(&tr) && tr.has_face(31.0));
+        // Or right on it, but half as big.
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 31.0, &[streamer()]);
+        tr.see_change(&Change::of(face(0.8, 0.7, 0.5)), WIDE, 31.0);
+        feed(&mut tr, 31.0, 40.0, &[face(0.85, 0.75, 0.08)]);
+        assert!(!tr.has_face(39.0));
+    }
+
+    #[test]
+    fn a_streamer_moving_about_is_still_followed() {
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 20.0, &[face(0.8, 0.6, 0.2)]);
+        // Leaning over changes the picture around the face, not beyond it.
+        tr.see_change(&Change::of(face(0.8, 0.6, 0.45)), WIDE, 20.0);
+        feed(&mut tr, 20.0, 22.0, &[face(0.88, 0.65, 0.2)]);
+        assert!(tr.followed.as_ref().unwrap().last_seen > 21.0);
+        // At the edge there is little beyond it to tell by: still followed.
+        tr.see_change(
+            &Change::of(Rect {
+                x: 0.6,
+                y: 0.2,
+                w: 0.4,
+                h: 0.8,
+            }),
+            WIDE,
+            22.0,
+        );
+        feed(&mut tr, 22.0, 24.0, &[face(0.8, 0.6, 0.19)]);
+        assert!(tr.followed.as_ref().unwrap().last_seen > 23.0);
+    }
+
+    #[test]
+    fn a_new_scene_starts_over_at_once() {
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 1.0, &[streamer()]);
+        feed(&mut tr, 1.0, 60.0, &[streamer(), other()]);
+        // Only the game cuts: the webcam is as it was.
+        let game = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.7,
+            h: 1.0,
+        };
+        tr.see_change(&Change::of(game), WIDE, 60.0);
+        feed(&mut tr, 60.0, 65.0, &[other()]);
+        assert!(on_streamer(&tr));
+        // To a full-size webcam, where the guest was.
+        tr.see_change(&Change::of(Rect::FULL), WIDE, 65.0);
+        feed(&mut tr, 65.0, 66.0, &[other()]);
+        assert!(!on_streamer(&tr) && tr.has_face(66.0));
+    }
+
+    #[test]
+    fn a_passer_by_picked_first_does_not_keep_the_streamer_out() {
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 10.0, &[streamer(), other()]);
+        assert!(!on_streamer(&tr), "the biggest first");
+        feed(&mut tr, 10.0, 40.0, &[streamer()]);
+        assert!(on_streamer(&tr));
     }
 
     #[test]

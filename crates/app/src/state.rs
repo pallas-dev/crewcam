@@ -33,6 +33,10 @@ pub struct Saved {
     pub regions: HashMap<String, [f32; 4]>,
     /// Sources whose region is shown as is while no face is found in it.
     pub fixed: HashSet<String>,
+    /// Don't switch to a face that just popped up (a video donation), or to
+    /// one seen next to the followed one (a collab guest).
+    pub ignore_pop_ups: bool,
+    pub ignore_guests: bool,
     /// Kind of faces to look for per source; [`Faces::default`] when missing.
     pub faces: HashMap<String, Faces>,
     /// Don't show the how-to when starting.
@@ -55,6 +59,8 @@ impl Default for Saved {
             spout: true,
             regions: HashMap::new(),
             fixed: HashSet::new(),
+            ignore_pop_ups: true,
+            ignore_guests: true,
             faces: HashMap::new(),
             skip_guide: false,
             frame: None,

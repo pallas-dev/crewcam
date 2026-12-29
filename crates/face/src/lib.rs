@@ -14,14 +14,16 @@
 mod anime;
 #[cfg(windows)]
 mod detect;
+mod scene;
 mod track;
 #[cfg(windows)]
 mod winml;
 #[cfg(windows)]
 mod yunet;
 
+pub use scene::{Change, SceneWatch};
 use thiserror::Error;
-pub use track::{Framing, Tracker};
+pub use track::{Framing, Ignore, Tracker};
 
 /// Axis-aligned rectangle in normalized frame coordinates (0..1 on both axes).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

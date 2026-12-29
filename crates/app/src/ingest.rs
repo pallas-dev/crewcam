@@ -11,7 +11,10 @@ use crewcam_decode::{
     Decoder, GpuDevice, GpuFrame, Nv12, PixelRect, PreviewFrame, nv12_crop_to_bgra,
     nv12_to_bgra_scaled,
 };
-use crewcam_face::{DETECT_WIDTH, Face, FaceDetector, FaceKind, Framing, Image, Rect, Tracker};
+use crewcam_face::{
+    Change, DETECT_WIDTH, Face, FaceDetector, FaceKind, Framing, Ignore, Image, Rect, SceneWatch,
+    Tracker,
+};
 use crewcam_output::{Output, SENDER_NAME};
 use crewcam_source_soop::{
     SoopClient,
@@ -124,6 +127,9 @@ pub struct Settings {
     /// What a frame hides of the slot at the left, top, right and bottom
     /// (fractions), as `f32` bits.
     covered: [AtomicU32; 4],
+    /// [`Ignore`].
+    ignore_pop_ups: AtomicBool,
+    ignore_guests: AtomicBool,
 }
 
 impl Default for Settings {
@@ -132,12 +138,16 @@ impl Default for Settings {
             aspect: AtomicU32::new(1f32.to_bits()),
             face_height: AtomicU32::new(Framing::default().face_height.to_bits()),
             covered: Default::default(),
+            ignore_pop_ups: AtomicBool::new(false),
+            ignore_guests: AtomicBool::new(false),
         }
     }
 }
 
 impl Settings {
-    pub fn set(&self, aspect: f32, face_height: f32, covered: [f32; 4]) {
+    pub fn set(&self, aspect: f32, face_height: f32, covered: [f32; 4], ignore: Ignore) {
+        self.ignore_pop_ups.store(ignore.pop_ups, Ordering::Relaxed);
+        self.ignore_guests.store(ignore.guests, Ordering::Relaxed);
         for (to, v) in self.covered.iter().zip(covered) {
             to.store(v.to_bits(), Ordering::Relaxed);
         }
@@ -152,6 +162,13 @@ impl Settings {
 
     fn face_height(&self) -> f32 {
         f32::from_bits(self.face_height.load(Ordering::Relaxed))
+    }
+
+    fn ignore(&self) -> Ignore {
+        Ignore {
+            pop_ups: self.ignore_pop_ups.load(Ordering::Relaxed),
+            guests: self.ignore_guests.load(Ordering::Relaxed),
+        }
     }
 
     fn covered(&self) -> [f32; 4] {
@@ -396,8 +413,10 @@ struct DetectJob {
     snapshot: Option<Image>,
 }
 
-/// Latest detection result: faces to follow + time of the frame they came from.
-type DetectResult = Arc<Mutex<Option<(Vec<Rect>, f64)>>>;
+/// Faces to follow, what changed in the picture, and the time of the frame.
+type Detected = (Vec<Rect>, Change, f64);
+/// Latest detection result.
+type DetectResult = Arc<Mutex<Option<Detected>>>;
 
 /// Where to look in one source, set from the editor.
 #[derive(Default)]
@@ -485,8 +504,10 @@ fn detect_loop(
             return;
         }
     };
+    let mut scene = SceneWatch::default();
     // Ends when the worker drops its sender.
     for job in jobs {
+        let change = scene.see(&job.small);
         let kind = person.kind();
         let Ok(mut faces) = detector.detect_kind(&job.small, kind) else {
             continue;
@@ -519,7 +540,7 @@ fn detect_loop(
         }
         let follow: Vec<Rect> = faces.iter().map(|f| f.rect).collect();
         if let Ok(mut r) = result.lock() {
-            *r = Some((follow, job.t));
+            *r = Some((follow, change, job.t));
         }
     }
 }
@@ -841,9 +862,11 @@ fn update_crop(
         .map(|r| fixed_crop(r, aspect, frame_aspect, ctx.settings.covered()));
     // Feed any new detection to the tracker.
     let latest = face.and_then(|fw| fw.result.lock().ok().and_then(|r| r.clone()));
-    if let Some((faces, at)) = latest
+    follow.tracker.ignore = ctx.settings.ignore();
+    if let Some((faces, change, at)) = latest
         && at > follow.fed
     {
+        follow.tracker.see_change(&change, frame_aspect, at);
         follow.tracker.update(&faces, frame_aspect, at);
         follow.fed = at;
     }
