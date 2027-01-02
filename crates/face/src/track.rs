@@ -4,10 +4,13 @@
 //! face is sometimes missed for a moment (turned head, hand in front). The
 //! tracker:
 //!
-//! - follows **one** person: it keeps matching the face it already follows
-//!   and only switches after that face has been gone for a while
-//!   and, as [`Tracker::ignore`] asks, not to a face that merely popped up or
-//!   that shared the picture with the followed one;
+//! - follows **one** person, whoever is most likely the streamer: real people
+//!   before drawn ones, and faces where webcams usually are (the lower
+//!   corners, or big in the middle) before the rest;
+//! - keeps matching the face it already follows, and only switches after that
+//!   face has been gone for a while and, as [`Tracker::ignore`] asks, not to a
+//!   face that merely popped up or that shared the picture with the followed
+//!   one; or when a much likelier one turns out to be there to stay;
 //! - frames that face head-and-shoulders at the slot's aspect ratio;
 //! - ignores small movements (dead zone) and eases into big ones, so the
 //!   crop does not wobble;
@@ -21,8 +24,21 @@
 //! Internally positions are in frame-height units (x in `0..aspect`, y in
 //! `0..1`) so that distances mean the same on both axes.
 
-use crate::{Rect, scene::Change};
+use crate::{Rect, Sort, scene::Change};
 use std::collections::VecDeque;
+
+/// A face in the picture, and what kind it is if that is known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Seen {
+    pub rect: Rect,
+    pub sort: Option<Sort>,
+}
+
+impl From<Rect> for Seen {
+    fn from(rect: Rect) -> Self {
+        Self { rect, sort: None }
+    }
+}
 
 /// How a face is placed in the crop.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -99,11 +115,23 @@ const COVERED_BEYOND: f32 = 0.4;
 const SAME_PLACE: f32 = 0.5;
 const SAME_FACE: f32 = 1.5;
 const MOVED_FACE: f32 = 1.3;
+/// A face this much less likely the streamer than the followed one (see
+/// [`rank`]) has to stay this many times longer to be followed.
+const WORSE: f32 = 0.5;
+const UNLIKELY: f64 = 4.0;
+/// One this much likelier is followed instead, once it has been there for a
+/// part of the time the followed one was seen, within these limits (s).
+const BETTER: f32 = 0.3;
+const BETTER_PART: f64 = 0.25;
+const BETTER_AFTER: (f64, f64) = (3.0, 60.0);
+/// With [`Ignore::pop_ups`], the first face to be followed has to be there
+/// for this long (s) where no webcam is expected.
+const SETTLED: f64 = 3.0;
+const EXPECTED: f32 = 0.5;
 /// Places remembered, and for how long after a face was last there (s).
 const SPOTS: usize = 32;
 const FORGET: f64 = 600.0;
 
-/// A detection this close
 /// A detection this close (in face heights) to the followed face is the same person.
 const MATCH_DISTANCE: f32 = 1.2;
 /// Keep following a missing face this long before switching to someone else (s).
@@ -141,6 +169,7 @@ const ZOOM_FOLLOW: f64 = 2.5;
 struct Spot {
     id: u64,
     face: Rect,
+    sort: Option<Sort>,
     /// How long a face was there in all (s).
     seen: f64,
     /// When it last appeared, and when it was last there.
@@ -207,7 +236,14 @@ pub struct Tracker {
     /// shape), instead of the whole frame.
     pub home: Option<Rect>,
     pub ignore: Ignore,
+    /// Where the user said the face is, if they did (normalized); faces passed
+    /// to [`Tracker::update`] are in it.
+    pub region: Option<Rect>,
     followed: Option<Followed>,
+    /// The one followed is no longer wanted, see [`Tracker::restart`].
+    over: bool,
+    /// Width / height of the frames.
+    aspect: f32,
     /// Every face seen lately, the followed one's included.
     spots: Vec<Spot>,
     next_spot: u64,
@@ -286,6 +322,38 @@ fn to_normalized(r: &Rect, aspect: f32) -> Rect {
     }
 }
 
+/// How likely a webcam is at `r` (normalized), from 0 to 1. While playing, it
+/// is mostly in one of the lower corners; otherwise big and in the middle. In
+/// the middle of a game a small face is rather part of the game.
+fn place_rank(r: &Rect) -> f32 {
+    let (x, y) = r.center();
+    let side = x.min(1.0 - x);
+    let corner = (side - 0.12).hypot(y - 0.8);
+    let corner = 1.0 - ((corner - 0.2) / 0.5).clamp(0.0, 1.0);
+    let middle = (x - 0.5).hypot(y - 0.5);
+    let middle = 1.0 - ((middle - 0.15) / 0.35).clamp(0.0, 1.0);
+    let size = ((r.h - 0.05) / 0.15).clamp(0.0, 1.0);
+    corner.max(0.75 * middle * size)
+}
+
+/// How likely a face is the streamer's: real people before drawn ones, likely
+/// places before others, and big before small. Only a face in an unlikely
+/// place loses to a drawn one in a likely one.
+fn rank(r: &Rect, sort: Option<Sort>) -> f32 {
+    let human = f32::from(sort == Some(Sort::Human));
+    human + 1.5 * place_rank(r) + 0.3 * (r.h / 0.5).min(1.0)
+}
+
+/// The same in a `region` the user set: whoever it was put around, so big for
+/// it and in its middle (a little above, with the shoulders in it too). What
+/// kind of face that is hardly matters.
+fn rank_within(r: &Rect, sort: Option<Sort>, region: &Rect) -> f32 {
+    let (x, y) = r.within(region).center();
+    let off = (x - 0.5).hypot((y - 0.45).abs() - 0.05);
+    let size = (r.h / region.h.max(0.01) * 3.5).min(1.0);
+    0.3 * f32::from(sort == Some(Sort::Human)) + (1.0 - 2.0 * off).max(0.0) + size
+}
+
 /// Crop of height `h`, centered at (`cx`, `cy`), pushed inside the frame.
 fn place(cx: f32, cy: f32, h: f32, out_aspect: f32, frame_aspect: f32) -> Rect {
     let w = h * out_aspect;
@@ -313,9 +381,20 @@ impl Tracker {
     /// Feeds one round of detections (normalized, as from
     /// [`FaceDetector::detect`](crate::FaceDetector::detect)) taken at time `t`
     /// (seconds) from a frame `frame_aspect` = width / height.
-    pub fn update(&mut self, faces: &[Rect], frame_aspect: f32, t: f64) {
-        let faces: Vec<Rect> = faces.iter().map(|f| to_units(f, frame_aspect)).collect();
-        let at = self.see_spots(&faces, t);
+    pub fn update<F: Into<Seen> + Copy>(&mut self, faces: &[F], frame_aspect: f32, t: f64) {
+        self.aspect = frame_aspect;
+        let (faces, sorts): (Vec<Rect>, Vec<Option<Sort>>) = faces
+            .iter()
+            .map(|f| (*f).into())
+            .map(|f: Seen| (to_units(&f.rect, frame_aspect), f.sort))
+            .unzip();
+        let at = self.see_spots(&faces, &sorts, t);
+        if self.over && self.follow_likeliest(&faces, &at, t) {
+            self.before = None;
+            self.over = false;
+            self.snap();
+            return;
+        }
         let ignore = self.ignore;
         let covered = ignore.pop_ups && self.covered;
         if let Some(followed) = &mut self.followed {
@@ -352,6 +431,8 @@ impl Tracker {
                 {
                     let (face, spot) = (back.face, back.id);
                     self.follow(face, spot, t);
+                } else if let Some((face, spot)) = self.better(id, t) {
+                    self.follow(face, spot, t);
                 }
                 return;
             }
@@ -361,7 +442,15 @@ impl Tracker {
         }
 
         let Some((spot, last_seen)) = self.followed.as_ref().map(|f| (f.spot, f.last_seen)) else {
-            self.follow_biggest(&faces, &at, t);
+            let settled = |s: &Spot| {
+                let place = place_rank(&to_normalized(&s.face, frame_aspect));
+                !ignore.pop_ups
+                    || self.region.is_some()
+                    || place >= EXPECTED
+                    || t - s.since >= SETTLED
+            };
+            let (faces, at) = self.only(&faces, &at, settled);
+            self.follow_likeliest(&faces, &at, t);
             return;
         };
         if self.cut_at.is_some_and(|c| c > last_seen) {
@@ -371,28 +460,39 @@ impl Tracker {
                 for s in &mut self.spots {
                     (s.seen, s.since, s.guest) = (0.0, t, false);
                 }
-                self.follow_biggest(&faces, &at, t);
+                self.follow_likeliest(&faces, &at, t);
                 self.before = None;
             }
             return;
         }
         let lost_seen = self.spot(spot).map_or(0.0, |s| s.seen);
-        let allowed = |id: u64| {
-            self.spot(id).is_none_or(|s| {
-                let popped_up = ignore.pop_ups && t - s.since < POP_UP;
-                let guest = ignore.guests && s.guest && s.seen < OUTSEEN * lost_seen.max(BRIEFLY);
-                self.before == Some(id) || !(popped_up || guest)
-            })
+        let lost_rank = self.spot(spot).map_or(0.0, |s| self.rank(s));
+        let allowed = |s: &Spot| {
+            let wait = match self.rank(s) >= lost_rank - WORSE {
+                true => POP_UP,
+                false => POP_UP * UNLIKELY,
+            };
+            let popped_up = ignore.pop_ups && t - s.since < wait;
+            let guest = ignore.guests && s.guest && s.seen < OUTSEEN * lost_seen.max(BRIEFLY);
+            self.before == Some(s.id) || !(popped_up || guest)
         };
-        let (faces, at): (Vec<Rect>, Vec<u64>) = faces
-            .iter()
-            .zip(&at)
-            .filter(|(_, id)| allowed(**id))
-            .map(|(f, id)| (*f, *id))
-            .unzip();
-        if self.follow_biggest(&faces, &at, t) {
+        let (faces, at) = self.only(&faces, &at, allowed);
+        if self.follow_likeliest(&faces, &at, t) {
             self.before = Some(self.before.unwrap_or(spot))
                 .filter(|b| self.followed.as_ref().is_some_and(|f| f.spot != *b));
+        }
+    }
+
+    /// Starts over, for when the user asked for someone else: whoever is most
+    /// likely the streamer among the faces passed next is followed at once.
+    /// The view stays until then, if that does not take long.
+    pub fn restart(&mut self) {
+        self.over = true;
+        self.before = None;
+        self.covered = false;
+        self.cut_at = None;
+        for s in &mut self.spots {
+            (s.seen, s.guest) = (0.0, false);
         }
     }
 
@@ -430,7 +530,7 @@ impl Tracker {
 
     /// Matches `faces` to the places known, adding new ones; returns the place
     /// of each.
-    fn see_spots(&mut self, faces: &[Rect], t: f64) -> Vec<u64> {
+    fn see_spots(&mut self, faces: &[Rect], sorts: &[Option<Sort>], t: f64) -> Vec<u64> {
         self.spots.retain(|s| t - s.last < FORGET);
         let hidden = self
             .followed
@@ -438,7 +538,7 @@ impl Tracker {
             .filter(|_| self.ignore.pop_ups && self.covered)
             .map(|f| f.spot);
         let mut ids = Vec::with_capacity(faces.len());
-        for f in faces {
+        for (f, sort) in faces.iter().zip(sorts) {
             let near = self
                 .spots
                 .iter_mut()
@@ -462,6 +562,7 @@ impl Tracker {
                     h,
                 };
                 s.last = t;
+                s.sort = sort.or(s.sort);
                 ids.push(s.id);
                 continue;
             }
@@ -479,6 +580,7 @@ impl Tracker {
             self.spots.push(Spot {
                 id: self.next_spot,
                 face: *f,
+                sort: *sort,
                 seen: 0.0,
                 since: t,
                 last: t,
@@ -499,13 +601,53 @@ impl Tracker {
         }
     }
 
-    /// Starts following the biggest of `faces`, at the places `at`.
-    fn follow_biggest(&mut self, faces: &[Rect], at: &[u64], t: f64) -> bool {
-        let biggest = faces
+    fn rank(&self, s: &Spot) -> f32 {
+        let face = to_normalized(&s.face, self.aspect);
+        match &self.region {
+            Some(r) => rank_within(&face, s.sort, r),
+            None => rank(&face, s.sort),
+        }
+    }
+
+    /// Those of `faces`, at the places `at`, whose place is `fine`.
+    fn only(
+        &self,
+        faces: &[Rect],
+        at: &[u64],
+        fine: impl Fn(&Spot) -> bool,
+    ) -> (Vec<Rect>, Vec<u64>) {
+        faces
             .iter()
             .zip(at)
-            .max_by(|a, b| a.0.area().total_cmp(&b.0.area()));
-        let Some((f, id)) = biggest else {
+            .filter(|(_, id)| self.spot(**id).is_none_or(&fine))
+            .map(|(f, id)| (*f, *id))
+            .unzip()
+    }
+
+    /// A face much likelier the streamer's than the one at `followed`, and
+    /// there to stay.
+    fn better(&self, followed: u64, t: f64) -> Option<(Rect, u64)> {
+        let now = self.spot(followed)?;
+        let (least, most) = BETTER_AFTER;
+        let wait = (now.seen * BETTER_PART).clamp(least, most);
+        self.spots
+            .iter()
+            .filter(|s| s.id != followed && s.last == t && t - s.since >= wait)
+            .filter(|s| self.rank(s) > self.rank(now) + BETTER)
+            .max_by(|a, b| self.rank(a).total_cmp(&self.rank(b)))
+            .map(|s| (s.face, s.id))
+    }
+
+    /// Starts following the one of `faces`, at the places `at`, that is most
+    /// likely the streamer's.
+    fn follow_likeliest(&mut self, faces: &[Rect], at: &[u64], t: f64) -> bool {
+        let likeliest = faces
+            .iter()
+            .zip(at)
+            .map(|f| (f, self.spot(*f.1).map_or(0.0, |s| self.rank(s))))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(f, _)| f);
+        let Some((f, id)) = likeliest else {
             return false;
         };
         let before = self.before;
@@ -525,14 +667,28 @@ impl Tracker {
     pub fn has_face(&self, t: f64) -> bool {
         self.followed
             .as_ref()
-            .is_some_and(|f| t - f.last_seen < RELEASE)
+            .is_some_and(|f| t - f.last_seen < self.release())
+    }
+
+    /// How long a missing face is kept in view (s).
+    fn release(&self) -> f64 {
+        match self.over {
+            true => KEEP_LOST,
+            false => RELEASE,
+        }
+    }
+
+    /// Where the followed face was last seen (normalized), at time `t`.
+    pub fn face(&self, t: f64) -> Option<Rect> {
+        let f = self.followed.as_ref().filter(|_| !self.over)?;
+        (t - f.last_seen < RELEASE).then(|| to_normalized(&f.face, self.aspect))
     }
 
     /// The face to frame at time `t`, if any.
     fn framed(&self, t: f64) -> Option<&Followed> {
         self.followed.as_ref().filter(|f| match self.home {
-            Some(_) => f.sizes.len() >= HOME_SEEN && t - f.last_seen < HOME_RELEASE,
-            None => t - f.last_seen < RELEASE,
+            Some(_) => !self.over && f.sizes.len() >= HOME_SEEN && t - f.last_seen < HOME_RELEASE,
+            None => t - f.last_seen < self.release(),
         })
     }
 
@@ -643,6 +799,63 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_face_asked_for_is_followed_at_once() {
+        let (streamer, guest) = (face(0.15, 0.8, 0.2), face(0.7, 0.4, 0.1));
+        let mut tr = Tracker {
+            ignore: Ignore {
+                pop_ups: true,
+                guests: true,
+            },
+            ..Tracker::default()
+        };
+        for i in 0..40 {
+            tr.update(&[streamer, guest], WIDE, i as f64 * 0.25);
+            tr.crop(1.0, WIDE, i as f64 * 0.25);
+        }
+        // Only the guest is in the region now.
+        tr.restart();
+        assert_eq!(tr.face(10.0), None);
+        tr.update(&[] as &[Rect], WIDE, 10.0);
+        assert!(tr.has_face(10.0), "the view stays for a moment");
+        tr.update(&[guest], WIDE, 10.1);
+        assert!(tr.face(10.1).unwrap().iou(&guest) > 0.9);
+        let shown = tr.crop(1.0, WIDE, 10.1);
+        let (x, _) = shown.center();
+        assert!((x - 0.7).abs() < 0.02, "no sweep across the picture: {x}");
+        // Nobody there: not for long.
+        tr.restart();
+        assert!(!tr.has_face(12.0));
+    }
+
+    #[test]
+    fn a_region_is_for_the_face_it_was_put_around() {
+        let avatar = face(0.85, 0.6, 0.34);
+        let region = Rect {
+            x: 0.85 - 1.5 * avatar.w,
+            y: 0.0,
+            w: 3.0 * avatar.w * 0.9,
+            h: 1.0,
+        };
+        let seen = |rect, sort| Seen {
+            rect,
+            sort: Some(sort),
+        };
+        let other = seen(face(0.68, 0.55, 0.07), Sort::Human);
+        let mut tr = Tracker::default();
+        for i in 0..40 {
+            tr.update(&[other, seen(avatar, Sort::Virtual)], WIDE, i as f64 * 0.25);
+        }
+        assert!(tr.face(9.75).unwrap().iou(&other.rect) > 0.9);
+        tr.region = Some(region);
+        tr.restart();
+        for i in 40..80 {
+            let t = i as f64 * 0.25;
+            tr.update(&[other, seen(avatar, Sort::Virtual)], WIDE, t);
+            assert!(tr.face(t).unwrap().iou(&avatar) > 0.9);
+        }
+    }
 
     #[test]
     fn a_covered_side_moves_the_face_into_view() {
@@ -1088,11 +1301,78 @@ mod tests {
 
     #[test]
     fn a_passer_by_picked_first_does_not_keep_the_streamer_out() {
+        // Two about as likely: the bigger one first, until only the other is left.
+        let (big, small) = (face(0.15, 0.75, 0.25), streamer());
         let mut tr = picky();
-        feed(&mut tr, 0.0, 10.0, &[streamer(), other()]);
-        assert!(!on_streamer(&tr), "the biggest first");
-        feed(&mut tr, 10.0, 40.0, &[streamer()]);
+        feed(&mut tr, 0.0, 10.0, &[small, big]);
+        assert!(!on_streamer(&tr));
+        feed(&mut tr, 10.0, 40.0, &[small]);
         assert!(on_streamer(&tr));
+    }
+
+    #[test]
+    fn webcam_places_come_first() {
+        let p = |x, y, h| place_rank(&face(x, y, h));
+        for corner in [p(0.12, 0.8, 0.12), p(0.9, 0.85, 0.1), p(0.78, 0.9, 0.1)] {
+            assert!(corner > 0.95, "{corner}");
+        }
+        let (big, small) = (p(0.5, 0.45, 0.35), p(0.5, 0.45, 0.06));
+        assert!(big > 0.7 && big < 0.8 && small < 0.5, "{big} {small}");
+        // Halfway up the side is still likelier than the top.
+        assert!(p(0.9, 0.5, 0.12) > 0.7 && p(0.85, 0.15, 0.12) < 0.2);
+
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 1.0, &[face(0.5, 0.15, 0.3), streamer()]);
+        assert!(on_streamer(&tr));
+        // Somewhere else only once it has been there for a while.
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 2.0, &[face(0.4, 0.2, 0.3)]);
+        assert!(!tr.has_face(2.0));
+        feed(&mut tr, 2.0, 4.0, &[face(0.4, 0.2, 0.3)]);
+        assert!(tr.has_face(4.0));
+    }
+
+    #[test]
+    fn real_people_come_before_drawn_ones() {
+        let seen = |rect, sort| Seen {
+            rect,
+            sort: Some(sort),
+        };
+        let feed = |tr: &mut Tracker, from: f64, to: f64, faces: &[Seen]| {
+            for i in 0..((to - from) * 4.0) as usize {
+                tr.update(faces, WIDE, from + i as f64 * 0.25);
+            }
+        };
+        // Halfway up the side, next to a character in the corner.
+        let person = seen(face(0.9, 0.5, 0.12), Sort::Human);
+        let drawn = seen(face(0.12, 0.8, 0.3), Sort::Virtual);
+        let mut tr = Tracker::default();
+        feed(&mut tr, 0.0, 1.0, &[drawn, person]);
+        assert!(on_streamer(&tr));
+        // Nobody else there: the avatar; then the person, once they stay.
+        let mut tr = Tracker::default();
+        feed(&mut tr, 0.0, 8.0, &[drawn]);
+        assert!(!on_streamer(&tr) && tr.has_face(8.0));
+        feed(&mut tr, 8.0, 10.0, &[drawn, person]);
+        assert!(!on_streamer(&tr));
+        feed(&mut tr, 10.0, 12.0, &[drawn, person]);
+        assert!(on_streamer(&tr));
+        // A real face in a video is not why to leave an avatar in its corner.
+        let video = seen(face(0.55, 0.2, 0.2), Sort::Human);
+        let avatar = seen(streamer(), Sort::Virtual);
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 60.0, &[video, avatar]);
+        assert!(on_streamer(&tr));
+    }
+
+    #[test]
+    fn a_face_in_an_odd_place_has_to_stay_longer() {
+        let mut tr = picky();
+        feed(&mut tr, 0.0, 30.0, &[streamer()]);
+        feed(&mut tr, 30.0, 80.0, &[face(0.5, 0.15, 0.3)]);
+        assert!(on_streamer(&tr));
+        feed(&mut tr, 80.0, 95.0, &[face(0.5, 0.15, 0.3)]);
+        assert!(!on_streamer(&tr));
     }
 
     #[test]

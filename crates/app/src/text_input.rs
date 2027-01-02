@@ -70,7 +70,7 @@ pub enum InputEvent {
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
-    placeholder: SharedString,
+    pub placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -83,6 +83,8 @@ pub struct TextInput {
     pub leading: Option<Icon>,
     /// Smaller field for a number in a toolbar.
     pub compact: bool,
+    /// Shown after the text, as "px" for a number.
+    pub unit: SharedString,
     /// Typed in since the text was last set from outside.
     edited: bool,
 }
@@ -104,6 +106,7 @@ impl TextInput {
             theme,
             leading: None,
             compact: false,
+            unit: "".into(),
             edited: false,
         }
     }
@@ -115,16 +118,6 @@ impl TextInput {
     /// Whether the user typed in it since the text was last set or cleared.
     pub fn is_editing(&self) -> bool {
         self.edited
-    }
-
-    /// Replaces the text and selects all of it, ready to be typed over.
-    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.edited = false;
-        self.content = text.into();
-        self.selected_range = 0..self.content.len();
-        self.selection_reversed = false;
-        self.marked_range = None;
-        cx.notify();
     }
 
     /// Replaces the text without selecting it, for a field that displays a value.
@@ -777,6 +770,14 @@ impl Render for TextInput {
                     .overflow_hidden()
                     .child(TextElement { input: cx.entity() }),
             )
+            .when(!self.unit.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(t.text_faint))
+                        .child(self.unit.clone()),
+                )
+            })
     }
 }
 

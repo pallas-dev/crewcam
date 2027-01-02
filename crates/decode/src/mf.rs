@@ -1,6 +1,7 @@
 //! Media Foundation H.264 decoder, D3D11 (DXVA) when available.
 
 use crate::{DecodeError, GpuDevice, GpuFrame, Nv12};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -9,11 +10,13 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -23,6 +26,70 @@ use windows::core::Interface;
 /// Nominal frame duration for input samples (60 fps); the decoder only uses it
 /// as a hint.
 const FRAME_DURATION: i64 = 166_667;
+
+/// Copies to the CPU that may be under way at once.
+const COPIES: usize = 4;
+
+/// Gives decoded frames their times. Broadcasts stamp frames in the order
+/// they are sent, which is not the order they are shown in when there are
+/// B-frames; pictures come out of the decoder in the latter. So every picture
+/// takes the earliest time not used yet rather than the one it was sent with.
+struct Times {
+    /// Times fed in and not handed out, ascending.
+    waiting: VecDeque<u64>,
+    /// Fewest left over after an input lately, and inputs since then: times
+    /// that are never used up belong to frames that never came out.
+    least: usize,
+    inputs: u32,
+}
+
+impl Times {
+    const WINDOW: u32 = 120;
+
+    fn new() -> Self {
+        Self {
+            waiting: VecDeque::new(),
+            least: usize::MAX,
+            inputs: 0,
+        }
+    }
+
+    fn fed(&mut self, t: u64) {
+        // The broadcast started over: what is left is on its old timeline.
+        if self
+            .waiting
+            .back()
+            .is_some_and(|b| b.abs_diff(t) > 20_000_000)
+        {
+            self.waiting.clear();
+        }
+        let at = self.waiting.partition_point(|w| *w <= t);
+        self.waiting.insert(at, t);
+    }
+
+    /// Time of the picture that just came out, which was sent at `sent`.
+    fn next(&mut self, sent: u64) -> u64 {
+        self.waiting.pop_front().unwrap_or(sent)
+    }
+
+    /// Everything an input gave has come out.
+    fn drained(&mut self) {
+        self.least = self.least.min(self.waiting.len());
+        self.inputs += 1;
+        if self.inputs >= Self::WINDOW {
+            self.waiting.drain(..self.least.min(self.waiting.len()));
+            (self.least, self.inputs) = (usize::MAX, 0);
+        }
+    }
+}
+
+/// A frame on its way to the CPU.
+struct Copy {
+    texture: ID3D11Texture2D,
+    size: (u32, u32),
+    visible: (u32, u32),
+    pts: u64,
+}
 
 fn init_err(what: &'static str) -> impl Fn(windows::core::Error) -> DecodeError {
     move |e| DecodeError::Init(format!("{what}: {e}"))
@@ -38,8 +105,11 @@ struct Gpu {
     _manager: IMFDXGIDeviceManager,
     /// Keeps a shared device alive while this decoder uses it.
     _shared: Option<Arc<GpuDevice>>,
-    /// CPU-readable copy target, recreated when the frame size changes.
-    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// Copies under way, oldest first, and textures for the next ones.
+    /// Reading a copy right after asking for it would wait for the GPU, and
+    /// hold up everything else on the device meanwhile.
+    copies: VecDeque<Copy>,
+    spare: Vec<(ID3D11Texture2D, (u32, u32))>,
 }
 
 struct State {
@@ -53,6 +123,7 @@ struct State {
     /// Visible size (e.g. 1920×1080).
     visible: (u32, u32),
     stride: usize,
+    times: Times,
 }
 
 /// Receives every decoded frame while it is still on the GPU.
@@ -74,8 +145,9 @@ impl Drop for MfDecoder {
 
 impl MfDecoder {
     /// `shared`: decode on this device (frames can then be used by other
-    /// code on it); `None` creates a private device.
-    pub fn new(shared: Option<Arc<GpuDevice>>) -> Result<Self, DecodeError> {
+    /// code on it); `None` creates a private device. Without `hardware` the
+    /// CPU decodes.
+    pub fn new(shared: Option<Arc<GpuDevice>>, hardware: bool) -> Result<Self, DecodeError> {
         unsafe {
             // S_FALSE / RPC_E_CHANGED_MODE are fine: COM is usable either way.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -83,7 +155,7 @@ impl MfDecoder {
         }
         // From here on, Drop shuts MF down again if anything fails.
         let mut me = Self { state: None };
-        me.state = Some(unsafe { State::new(shared)? });
+        me.state = Some(unsafe { State::new(shared, hardware)? });
         Ok(me)
     }
 
@@ -93,7 +165,8 @@ impl MfDecoder {
 
     /// Decodes one access unit. Every output frame decoded on the GPU goes to
     /// `on_gpu`. Frames are copied to the CPU only while `want` is set: the
-    /// first one that comes out then goes to `sink` and clears it.
+    /// first one that comes out is then copied, which clears it, and goes to
+    /// `sink` once it is there, a frame or two later.
     pub fn push(
         &mut self,
         access_unit: &[u8],
@@ -107,8 +180,36 @@ impl MfDecoder {
     }
 }
 
+impl Gpu {
+    /// A CPU-readable NV12 texture.
+    unsafe fn staging(&self, (width, height): (u32, u32)) -> Result<ID3D11Texture2D, DecodeError> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe {
+            self._device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .map_err(dec_err("스테이징 텍스처"))?;
+        }
+        texture.ok_or_else(|| DecodeError::Decode("스테이징 텍스처 없음".into()))
+    }
+}
+
 impl State {
-    unsafe fn new(shared: Option<Arc<GpuDevice>>) -> Result<Self, DecodeError> {
+    unsafe fn new(shared: Option<Arc<GpuDevice>>, hardware: bool) -> Result<Self, DecodeError> {
         unsafe {
             let mft: IMFTransform =
                 CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)
@@ -118,7 +219,10 @@ impl State {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
             // Hardware first; on any failure keep going in software.
-            let gpu = Self::attach_gpu(&mft, shared).ok();
+            let gpu = match hardware {
+                true => Self::attach_gpu(&mft, shared).ok(),
+                false => None,
+            };
 
             let input = MFCreateMediaType().map_err(init_err("입력 형식"))?;
             input
@@ -141,6 +245,7 @@ impl State {
                 coded: (0, 0),
                 visible: (0, 0),
                 stride: 0,
+                times: Times::new(),
             };
             st.set_output_type()
                 .map_err(|e| DecodeError::Init(e.to_string()))?;
@@ -169,7 +274,8 @@ impl State {
                     ctx: shared.context().clone(),
                     _manager: manager,
                     _shared: Some(shared),
-                    staging: None,
+                    copies: VecDeque::new(),
+                    spare: Vec::new(),
                 });
             }
             let (mut device, mut ctx) = (None, None);
@@ -177,7 +283,8 @@ impl State {
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -201,7 +308,8 @@ impl State {
                 ctx,
                 _manager: manager,
                 _shared: None,
-                staging: None,
+                copies: VecDeque::new(),
+                spare: Vec::new(),
             })
         }
     }
@@ -279,7 +387,12 @@ impl State {
 
             for _ in 0..8 {
                 match self.mft.ProcessInput(0, &sample, 0) {
-                    Ok(()) => return self.drain(want, on_gpu.as_deref_mut(), sink),
+                    Ok(()) => {
+                        self.times.fed(pts);
+                        self.drain(want, on_gpu.as_deref_mut(), sink)?;
+                        self.times.drained();
+                        return self.collect(sink);
+                    }
                     // Full: take frames out, then retry.
                     Err(e) if e.code() == MF_E_NOTACCEPTING => {
                         self.drain(want, on_gpu.as_deref_mut(), sink)?
@@ -320,14 +433,14 @@ impl State {
                 drop(ManuallyDrop::take(&mut out[0].pEvents));
                 match r {
                     Ok(()) => {
-                        if let (Some(f), Some(s)) = (on_gpu.as_deref_mut(), sample.as_ref()) {
-                            self.emit_gpu(s, f);
+                        let Some(s) = sample else { continue };
+                        let sent = s.GetSampleTime().unwrap_or(0).max(0) as u64;
+                        let pts = self.times.next(sent);
+                        if let Some(f) = on_gpu.as_deref_mut() {
+                            self.emit_gpu(&s, pts, f);
                         }
-                        if let (true, Some(s)) = (*want, sample) {
-                            let pts = s.GetSampleTime().unwrap_or(0).max(0) as u64;
-                            if self.readback(&s, pts, sink)? {
-                                *want = false;
-                            }
+                        if *want && self.readback(&s, pts, sink)? {
+                            *want = false;
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
@@ -341,11 +454,11 @@ impl State {
     }
 
     /// Hands a GPU-decoded frame to `f` (no-op for software output).
-    unsafe fn emit_gpu(&self, sample: &IMFSample, f: &mut dyn FnMut(GpuFrame<'_>)) {
+    unsafe fn emit_gpu(&self, sample: &IMFSample, pts: u64, f: &mut dyn FnMut(GpuFrame<'_>)) {
         unsafe {
-            if self.gpu.is_none() {
+            let Some(gpu) = &self.gpu else {
                 return;
-            }
+            };
             let Ok(dx) = sample
                 .GetBufferByIndex(0)
                 .and_then(|b| b.cast::<IMFDXGIBuffer>())
@@ -365,14 +478,56 @@ impl State {
             f(GpuFrame {
                 texture: &tex,
                 subresource: sub,
+                device: &gpu._device,
+                context: &gpu.ctx,
                 width: self.visible.0.min(desc.Width),
                 height: self.visible.1.min(desc.Height),
-                pts: sample.GetSampleTime().unwrap_or(0).max(0) as u64,
+                pts,
             });
         }
     }
 
-    /// Copies a decoded frame to the CPU and hands it to `sink`.
+    /// Hands the copies that are there to `sink`, oldest first.
+    unsafe fn collect(&mut self, sink: &mut dyn FnMut(Nv12<'_>, u64)) -> Result<(), DecodeError> {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return Ok(());
+        };
+        while let Some(copy) = gpu.copies.front() {
+            let flags = D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32;
+            unsafe {
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                match gpu
+                    .ctx
+                    .Map(&copy.texture, 0, D3D11_MAP_READ, flags, Some(&mut map))
+                {
+                    Ok(()) => {}
+                    Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(()),
+                    Err(e) => return Err(dec_err("텍스처 읽기")(e)),
+                }
+                let pitch = map.RowPitch as usize;
+                let rows = copy.size.1 as usize;
+                let data = std::slice::from_raw_parts(map.pData as *const u8, pitch * rows * 3 / 2);
+                sink(
+                    Nv12 {
+                        data,
+                        pitch,
+                        width: copy.visible.0.min(copy.size.0),
+                        height: copy.visible.1.min(copy.size.1),
+                        uv_offset: pitch * rows,
+                    },
+                    copy.pts,
+                );
+                gpu.ctx.Unmap(&copy.texture, 0);
+            }
+            if let Some(c) = gpu.copies.pop_front() {
+                gpu.spare.push((c.texture, c.size));
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts copying a frame decoded on the GPU to the CPU (see
+    /// [`collect`](Self::collect)); hands one decoded in software to `sink`.
     unsafe fn readback(
         &mut self,
         sample: &IMFSample,
@@ -383,7 +538,15 @@ impl State {
             let buf = sample.GetBufferByIndex(0).map_err(dec_err("출력 버퍼"))?;
             let visible = self.visible;
 
-            if let (Some(gpu), Ok(dx)) = (self.gpu.as_mut(), buf.cast::<IMFDXGIBuffer>()) {
+            if self.gpu.is_some()
+                && let Ok(dx) = buf.cast::<IMFDXGIBuffer>()
+            {
+                self.collect(sink)?;
+                // All of them under way: a later frame then. Waiting for the
+                // GPU keeps a processor core busy.
+                let Some(gpu) = self.gpu.as_mut().filter(|g| g.copies.len() < COPIES) else {
+                    return Ok(false);
+                };
                 let mut raw: *mut c_void = std::ptr::null_mut();
                 dx.GetResource(&ID3D11Texture2D::IID, &mut raw)
                     .map_err(dec_err("GPU 텍스처"))?;
@@ -391,55 +554,21 @@ impl State {
                 let sub = dx.GetSubresourceIndex().map_err(dec_err("GPU 텍스처"))?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
-                if gpu
-                    .staging
-                    .as_ref()
-                    .is_none_or(|(_, w, h)| (*w, *h) != (desc.Width, desc.Height))
-                {
-                    let sd = D3D11_TEXTURE2D_DESC {
-                        Width: desc.Width,
-                        Height: desc.Height,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: DXGI_FORMAT_NV12,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Usage: D3D11_USAGE_STAGING,
-                        BindFlags: 0,
-                        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                        MiscFlags: 0,
-                    };
-                    let mut staging = None;
-                    gpu._device
-                        .CreateTexture2D(&sd, None, Some(&mut staging))
-                        .map_err(dec_err("스테이징 텍스처"))?;
-                    gpu.staging = staging.map(|s| (s, desc.Width, desc.Height));
-                }
-                let Some((staging, _, _)) = gpu.staging.as_ref() else {
-                    return Ok(false);
+                let size = (desc.Width, desc.Height);
+                gpu.spare.retain(|(_, s)| *s == size);
+                let texture = match gpu.spare.pop() {
+                    Some((t, _)) => t,
+                    None => gpu.staging(size)?,
                 };
                 gpu.ctx
-                    .CopySubresourceRegion(staging, 0, 0, 0, 0, &tex, sub, None);
-                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-                gpu.ctx
-                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
-                    .map_err(dec_err("텍스처 읽기"))?;
-                let pitch = map.RowPitch as usize;
-                let rows = desc.Height as usize;
-                let data = std::slice::from_raw_parts(map.pData as *const u8, pitch * rows * 3 / 2);
-                sink(
-                    Nv12 {
-                        data,
-                        pitch,
-                        width: visible.0.min(desc.Width),
-                        height: visible.1.min(desc.Height),
-                        uv_offset: pitch * rows,
-                    },
+                    .CopySubresourceRegion(&texture, 0, 0, 0, 0, &tex, sub, None);
+                gpu.ctx.Flush();
+                gpu.copies.push_back(Copy {
+                    texture,
+                    size,
+                    visible,
                     pts,
-                );
-                gpu.ctx.Unmap(staging, 0);
+                });
                 return Ok(true);
             }
 
@@ -482,5 +611,44 @@ impl State {
             }
             Ok(true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_take_times_in_the_order_they_are_shown() {
+        let mut t = Times::new();
+        // I P B P B: every B comes out with the P sent before it.
+        t.fed(0);
+        assert_eq!(t.next(0), 0);
+        t.drained();
+        let mut out = Vec::new();
+        for i in 0..50u64 {
+            let (p, b) = (17 + i * 33, 33 + i * 33);
+            t.fed(p);
+            t.drained();
+            t.fed(b);
+            out.extend([t.next(b), t.next(p)]);
+            t.drained();
+        }
+        assert!(out.windows(2).all(|w| w[0] < w[1]), "{out:?}");
+    }
+
+    #[test]
+    fn times_of_lost_frames_are_dropped() {
+        let mut t = Times::new();
+        // Two inputs never come out.
+        t.fed(1);
+        t.fed(2);
+        for i in 3..200u64 {
+            t.fed(i);
+            t.next(i);
+            t.drained();
+        }
+        t.fed(500);
+        assert_eq!(t.next(500), 500);
     }
 }

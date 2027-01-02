@@ -15,6 +15,7 @@ mod anime;
 #[cfg(windows)]
 mod detect;
 mod scene;
+mod sort;
 mod track;
 #[cfg(windows)]
 mod winml;
@@ -22,8 +23,9 @@ mod winml;
 mod yunet;
 
 pub use scene::{Change, SceneWatch};
+pub use sort::{Sort, Sorter, close_up};
 use thiserror::Error;
-pub use track::{Framing, Ignore, Tracker};
+pub use track::{Framing, Ignore, Seen, Tracker};
 
 /// Axis-aligned rectangle in normalized frame coordinates (0..1 on both axes).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -50,6 +52,16 @@ impl Rect {
         self.w * self.h
     }
 
+    /// This in the coordinates of `area`.
+    pub fn within(&self, area: &Rect) -> Rect {
+        Rect {
+            x: (self.x - area.x) / area.w,
+            y: (self.y - area.y) / area.h,
+            w: self.w / area.w,
+            h: self.h / area.h,
+        }
+    }
+
     /// Intersection over union.
     pub fn iou(&self, o: &Rect) -> f32 {
         let iw = ((self.x + self.w).min(o.x + o.w) - self.x.max(o.x)).max(0.0);
@@ -68,18 +80,6 @@ pub struct Face {
     /// Eyes, nose tip and mouth corners (YuNet order), if the detector
     /// gives them.
     pub landmarks: Option<[[f32; 2]; 5]>,
-}
-
-/// Real and anime faces together, largest first. Where both found the same
-/// face the real-face one stays: it has landmarks.
-fn merge(mut human: Vec<Face>, anime: Vec<Face>) -> Vec<Face> {
-    let extra: Vec<Face> = anime
-        .into_iter()
-        .filter(|a| human.iter().all(|h| h.rect.iou(&a.rect) < 0.3))
-        .collect();
-    human.extend(extra);
-    human.sort_by(|a, b| b.rect.area().total_cmp(&a.rect.area()));
-    human
 }
 
 /// Non-maximum suppression: keeps the best-scoring item of each group of
@@ -141,6 +141,89 @@ pub enum FaceKind {
     Both,
 }
 
+/// Where to look for one kind of faces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scan {
+    No,
+    /// Only around this place (normalized), to keep up with a face known to
+    /// be there: takes a fraction of the time.
+    Near(Rect),
+    Everywhere,
+}
+
+/// One face as each model saw it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Found {
+    /// By the model for real faces, and by the one for drawn ones.
+    pub human: Option<Face>,
+    pub drawn: Option<Face>,
+}
+
+impl Found {
+    /// The box that fits best, for a face of this sort: the models draw them
+    /// differently, and going back and forth would make the crop jump.
+    pub fn rect(&self, sort: Option<Sort>) -> Rect {
+        let (first, second) = match sort {
+            Some(Sort::Virtual) => (self.drawn, self.human),
+            _ => (self.human, self.drawn),
+        };
+        first.or(second).map(|f| f.rect).unwrap_or_default()
+    }
+}
+
+/// Puts together what each model found.
+fn pair(human: Vec<Face>, mut drawn: Vec<Face>) -> Vec<Found> {
+    let mut found: Vec<Found> = human
+        .into_iter()
+        .map(|h| {
+            let same = (0..drawn.len())
+                .map(|i| (i, drawn[i].rect.iou(&h.rect)))
+                .filter(|(_, iou)| *iou >= 0.3)
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            Found {
+                human: Some(h),
+                drawn: same.map(|(i, _)| drawn.swap_remove(i)),
+            }
+        })
+        .collect();
+    found.extend(drawn.into_iter().map(|d| Found {
+        human: None,
+        drawn: Some(d),
+    }));
+    found
+}
+
+/// The part of `image` around `at`, big enough for the face there to move.
+/// Sides are what the model takes (multiples of 32) where the image allows.
+fn around(image: &Image, at: Rect) -> (Image, Rect) {
+    let (w, h) = (image.width as f32, image.height as f32);
+    let side = ((at.w * w).max(at.h * h) * 3.0).max(128.0) as u32;
+    let side = side.div_ceil(32) * 32;
+    let (cw, ch) = (side.min(image.width), side.min(image.height));
+    let (cx, cy) = at.center();
+    let from = |c: f32, all: u32, part: u32| {
+        ((c * all as f32 - part as f32 / 2.0).max(0.0) as u32).min(all - part)
+    };
+    let (x, y) = (from(cx, image.width, cw), from(cy, image.height, ch));
+    let mut bgra = Vec::with_capacity((cw * ch * 4) as usize);
+    for row in y..y + ch {
+        let i = ((row * image.width + x) * 4) as usize;
+        bgra.extend_from_slice(&image.bgra[i..i + (cw * 4) as usize]);
+    }
+    let area = Rect {
+        x: x as f32 / w,
+        y: y as f32 / h,
+        w: cw as f32 / w,
+        h: ch as f32 / h,
+    };
+    let image = Image {
+        width: cw,
+        height: ch,
+        bgra,
+    };
+    (image, area)
+}
+
 /// Finds faces in video frames.
 pub struct FaceDetector {
     #[cfg(windows)]
@@ -198,34 +281,110 @@ impl FaceDetector {
     }
 
     /// Faces of `kind` in `image`, largest first. Anime faces come without
-    /// landmarks. If the anime model cannot
-    /// load, its error is returned (for [`FaceKind::Both`], only when the
-    /// real-face pass finds nothing either).
+    /// landmarks.
     pub fn detect_kind(&mut self, image: &Image, kind: FaceKind) -> Result<Vec<Face>, FaceError> {
+        let (human, drawn) = match kind {
+            FaceKind::Human => (Scan::Everywhere, Scan::No),
+            FaceKind::Anime => (Scan::No, Scan::Everywhere),
+            FaceKind::Both => (Scan::Everywhere, Scan::Everywhere),
+        };
+        let found = self.find(image, human, drawn)?;
+        let mut faces: Vec<Face> = found.iter().filter_map(|f| f.human.or(f.drawn)).collect();
+        faces.sort_by(|a, b| b.rect.area().total_cmp(&a.rect.area()));
+        Ok(faces)
+    }
+
+    /// Looks for faces with the model for real ones where `human` says, and
+    /// with the anime model where `drawn` does. If the latter cannot load, its error is
+    /// returned when it was all that was asked for.
+    pub fn find(
+        &mut self,
+        image: &Image,
+        human: Scan,
+        drawn: Scan,
+    ) -> Result<Vec<Found>, FaceError> {
+        let real = self.scan(image, human, Self::detect_faces)?;
+        let drawn = self.scan(image, drawn, Self::detect_drawn);
+        match drawn {
+            Err(e) if human == Scan::No => Err(e),
+            drawn => Ok(pair(real, drawn.unwrap_or_default())),
+        }
+    }
+
+    fn scan(
+        &mut self,
+        image: &Image,
+        scan: Scan,
+        detect: fn(&mut Self, &Image) -> Result<Vec<Face>, FaceError>,
+    ) -> Result<Vec<Face>, FaceError> {
+        let at = match scan {
+            Scan::No => return Ok(Vec::new()),
+            Scan::Everywhere => return detect(self, image),
+            Scan::Near(at) => at,
+        };
+        let (part, area) = around(image, at);
+        let place = |x: f32, y: f32| [area.x + x * area.w, area.y + y * area.h];
+        let mut faces = detect(self, &part)?;
+        for f in &mut faces {
+            let [x, y] = place(f.rect.x, f.rect.y);
+            f.rect = Rect {
+                x,
+                y,
+                w: f.rect.w * area.w,
+                h: f.rect.h * area.h,
+            };
+            f.landmarks = f.landmarks.map(|l| l.map(|[x, y]| place(x, y)));
+        }
+        Ok(faces)
+    }
+
+    fn detect_drawn(&mut self, image: &Image) -> Result<Vec<Face>, FaceError> {
         #[cfg(windows)]
         {
-            let human = match kind {
-                FaceKind::Anime => Vec::new(),
-                _ => self.detect_faces(image)?,
-            };
-            if kind == FaceKind::Human {
-                return Ok(human);
-            }
             let anime = self
                 .anime
                 .get_or_insert_with(|| anime::AnimeFaces::new().map_err(|e| e.to_string()));
-            let drawn = match anime {
-                Ok(a) => a.detect(image)?,
-                Err(e) if human.is_empty() => return Err(FaceError::Init(e.clone())),
-                Err(_) => Vec::new(),
-            };
-            Ok(merge(human, drawn))
+            match anime {
+                Ok(a) => a.detect(image),
+                Err(e) => Err(FaceError::Init(e.clone())),
+            }
         }
         #[cfg(not(windows))]
         {
-            let _ = (image, kind);
+            let _ = image;
             Err(FaceError::Unsupported)
         }
+    }
+
+    /// Whether real and drawn faces can be told apart.
+    pub fn can_judge(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            let anime = self
+                .anime
+                .get_or_insert_with(|| anime::AnimeFaces::new().map_err(|e| e.to_string()));
+            matches!(self.backend, Backend::YuNet(_)) && anime.is_ok()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Judges `face` by `image`, which shows `area` of the frame (see
+    /// [`close_up`]): above 0 for a drawn face, below for a real one; `None`
+    /// when it is no face after all.
+    pub fn judge(
+        &mut self,
+        image: &Image,
+        area: &Rect,
+        face: &Rect,
+    ) -> Result<Option<f32>, FaceError> {
+        let image = sort::resize(image);
+        let human = self.detect_faces(&image)?;
+        let drawn = self.detect_drawn(&image)?;
+        let at = face.within(area);
+        Ok(sort::judge(&image, &at, &human, &drawn))
     }
 
     /// Faces in `image` with landmarks when available, largest first.

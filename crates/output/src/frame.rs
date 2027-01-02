@@ -4,6 +4,7 @@
 
 use crewcam_layout::{FrameEdges, FrameInfo, Side};
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// The picture is examined at this size at most (longer side).
@@ -91,6 +92,73 @@ impl PartialEq for Frame {
 impl std::fmt::Debug for Frame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Frame({}x{})", self.0.width, self.0.height)
+    }
+}
+
+/// A picture filling a slot while there is no face to show, cut to its
+/// proportions. Cheap to clone; equal only to its own clones.
+#[derive(Clone)]
+pub struct Picture(Arc<PictureData>);
+
+struct PictureData {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl Picture {
+    /// `rgba`: `width`×`height` pixels, straight (not premultiplied) alpha.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+        let size = width as usize * height as usize * 4;
+        (size > 0 && rgba.len() == size).then(|| {
+            Self(Arc::new(PictureData {
+                width,
+                height,
+                rgba,
+            }))
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.0.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.0.height
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        &self.0.rgba
+    }
+
+    /// The part (x, y, w, h, 0 to 1) that fills a slot of `w`×`h`.
+    pub(crate) fn crop(&self, w: f32, h: f32) -> [f32; 4] {
+        let (own, slot) = (self.0.width as f32 / self.0.height as f32, w / h);
+        let (cw, ch) = match own > slot {
+            true => (slot / own, 1.0),
+            false => (1.0, own / slot),
+        };
+        [(1.0 - cw) / 2.0, (1.0 - ch) / 2.0, cw, ch]
+    }
+}
+
+impl PartialEq for Picture {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Picture {}
+
+impl Hash for Picture {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state)
+    }
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Picture({}x{})", self.0.width, self.0.height)
     }
 }
 
@@ -400,6 +468,16 @@ fn measure(map: &Map, hole: &[bool]) -> (FrameEdges, FrameEdges) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_fill_slots_without_being_squeezed() {
+        let wide = Picture::new(200, 100, vec![0; 80_000]).unwrap();
+        assert_eq!(wide.crop(300.0, 300.0), [0.25, 0.0, 0.5, 1.0]);
+        assert_eq!(wide.crop(400.0, 200.0), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(wide.crop(400.0, 100.0), [0.0, 0.25, 1.0, 0.5]);
+        assert!(Picture::new(2, 2, vec![0; 3]).is_none());
+        assert!(Picture::new(0, 2, Vec::new()).is_none());
+    }
 
     /// A `w`×`h` picture with the alpha `f` gives each pixel.
     fn picture(w: u32, h: u32, f: impl Fn(u32, u32) -> u8) -> Frame {

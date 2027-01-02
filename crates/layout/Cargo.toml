@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 serde.workspace = true
+unicode-segmentation = "1"
 
 [dev-dependencies]
 serde_json.workspace = true

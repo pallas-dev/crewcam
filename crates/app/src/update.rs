@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Duration;
 use ureq::Agent;
-use ureq::tls::{TlsConfig, TlsProvider};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 const LATEST: &str = "https://api.github.com/repos/pallas-dev/crewcam/releases/latest";
 /// The running version.
@@ -37,6 +37,8 @@ fn agent(timeout: Duration) -> Agent {
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::NativeTls)
+                // Windows' own certificates; the default ones miss some sites.
+                .root_certs(RootCerts::PlatformVerifier)
                 .build(),
         )
         .build()

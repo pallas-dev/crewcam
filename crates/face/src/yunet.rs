@@ -21,9 +21,28 @@ pub struct YuNet {
     pub threshold: f32,
 }
 
+/// The model with its input height and width, 640 as published, left open:
+/// the network itself works at any size. In ONNX (protobuf) terms, both
+/// dimensions go from `dim_value: 640` to a `dim_param` of the same length.
+fn free_size(model: &[u8]) -> Vec<u8> {
+    const FIXED: [u8; 5] = [0x0a, 3, 0x08, 0x80, 0x05];
+    let mut model = model.to_vec();
+    let at: Vec<usize> = (0..model.len().saturating_sub(FIXED.len()))
+        .filter(|&i| model[i..].starts_with(&FIXED))
+        .collect();
+    if let [h, w] = at[..] {
+        model[h + 2..h + 5].copy_from_slice(&[0x12, 1, b'h']);
+        model[w + 2..w + 5].copy_from_slice(&[0x12, 1, b'w']);
+    }
+    model
+}
+
 impl YuNet {
     pub fn new(threshold: f32) -> Result<Self, FaceError> {
-        let session = Session::new(MODEL, "YuNet")?;
+        // With sizes left free it takes as long as the image is big; if that
+        // does not load, as it comes.
+        let session =
+            Session::new(&free_size(MODEL), "YuNet").or_else(|_| Session::new(MODEL, "YuNet"))?;
         let fixed = match session.input_shape.as_slice() {
             [_, _, h, w] if *h > 0 && *w > 0 => Some((*w as usize, *h as usize)),
             _ => None,

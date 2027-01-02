@@ -69,12 +69,15 @@ SOFTWARE.
 ## GNU Affero General Public License v3.0 only
 
 Used by:
-- crewcam 0.1.2 (https://github.com/pallas-dev/crewcam)
-- crewcam-decode 0.1.2 (https://github.com/pallas-dev/crewcam)
-- crewcam-face 0.1.2 (https://github.com/pallas-dev/crewcam)
-- crewcam-layout 0.1.2 (https://github.com/pallas-dev/crewcam)
-- crewcam-output 0.1.2 (https://github.com/pallas-dev/crewcam)
-- crewcam-source-soop 0.1.2 (https://github.com/pallas-dev/crewcam)
+- crewcam 0.2.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-art 0.2.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-browser 0.2.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-decode 0.2.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-discord 0.2.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-face 0.2.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-layout 0.2.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-output 0.2.0 (https://github.com/pallas-dev/crewcam)
+- crewcam-source-soop 0.2.0 (https://github.com/pallas-dev/crewcam)
 
 ```
 GNU AFFERO GENERAL PUBLIC LICENSE

@@ -13,7 +13,7 @@ use std::time::Duration;
 use thiserror::Error;
 use ureq::{
     Agent,
-    tls::{TlsConfig, TlsProvider},
+    tls::{RootCerts, TlsConfig, TlsProvider},
 };
 
 const LIVE_API: &str = "https://live.sooplive.com/afreeca/player_live_api.php";
@@ -242,6 +242,8 @@ impl SoopClient {
             .tls_config(
                 TlsConfig::builder()
                     .provider(TlsProvider::NativeTls)
+                    // Windows' own certificates; the default ones miss some sites.
+                    .root_certs(RootCerts::PlatformVerifier)
                     .build(),
             )
             .build();

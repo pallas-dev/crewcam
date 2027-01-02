@@ -7,6 +7,11 @@
 //! order, A→Z, …) lives in [`order`].
 
 pub mod order;
+mod speaking;
+
+pub use speaking::{
+    Level, LightStyle, LightStyles, Motion, Pose, mark_left, picture_area, picture_strength,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,21 +22,17 @@ pub const CANVAS: (f32, f32) = (1920.0, 1080.0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutKind {
-    /// A row along the bottom edge; wraps upward when it runs out of width.
+    /// At the middle of the bottom edge; wraps upward.
     Bottom,
-    /// A row along the top edge; wraps downward.
+    /// At the middle of the top edge; wraps downward.
     Top,
-    /// A column along the left edge; wraps rightward.
+    /// At the middle of the left edge; wraps rightward.
     Left,
-    /// A column along the right edge; wraps leftward.
+    /// At the middle of the right edge; wraps leftward.
     Right,
-    /// A row in the top-left corner: along the top edge from the left.
     TopLeft,
-    /// A row in the top-right corner: along the top edge, ending at the right.
     TopRight,
-    /// A row in the bottom-left corner.
     BottomLeft,
-    /// A row in the bottom-right corner.
     BottomRight,
     /// A centered grid that picks the column count giving the largest slots.
     /// Ignores [`SlotLayout::slot_size`].
@@ -76,6 +77,8 @@ pub enum NoFace {
     Hide,
     /// Filled with black, name tag included.
     Black,
+    /// Filled with a picture, likewise.
+    Picture,
 }
 
 /// Where a slot's name sits: one of nine spots, corners and edges and the middle.
@@ -115,14 +118,17 @@ impl NamePos {
     }
 }
 
-/// Inside the slot, or just past its nearest edge.
+/// Inside the slot, or just past one of its edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NameSide {
     #[default]
     Inside,
-    /// Above, below or beside the slot. The middle spot stays inside.
+    /// Above or below the slot, or beside it halfway down. The middle spot
+    /// stays inside.
     Outside,
+    /// Beside the slot, also in the corners.
+    Beside,
 }
 
 /// How thick the strokes of names are.
@@ -131,26 +137,11 @@ pub enum NameSide {
 pub enum NameWeight {
     Regular,
     #[default]
+    #[serde(alias = "heavy")]
     Bold,
-    /// Heavier than the font's own bold, whatever weights it comes in.
-    Heavy,
 }
 
-impl NameWeight {
-    pub const ALL: [NameWeight; 3] = [NameWeight::Regular, NameWeight::Bold, NameWeight::Heavy];
-
-    /// How far strokes are thickened on each side beyond what the font has,
-    /// relative to the text size.
-    pub fn thicken(self) -> f32 {
-        match self {
-            NameWeight::Heavy => 0.03,
-            _ => 0.0,
-        }
-    }
-}
-
-/// Name text colour, `0xRRGGBB`, saved as `"#RRGGBB"`. Its outline is dark
-/// for light colours and light for dark ones.
+/// Colour of names or their outline, `0xRRGGBB`, saved as `"#RRGGBB"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NameColor(pub u32);
 
@@ -182,13 +173,22 @@ impl<'de> Deserialize<'de> for NameColor {
 #[serde(default)]
 pub struct SlotLayout {
     pub kind: LayoutKind,
+    /// Slots go on top of each other rather than next to each other; `None`
+    /// for what suits [`SlotLayout::kind`]. A grid is filled that way.
+    pub stacked: Option<bool>,
     /// Pick the slot size from the slot count instead of [`SlotLayout::slot_size`].
     pub auto_size: bool,
     /// Slot width in canvas pixels when not [`SlotLayout::auto_size`]. A grid
     /// never grows past it but may shrink below it to fit.
     pub slot_size: f32,
-    /// Space between slots in canvas pixels.
-    pub gap: f32,
+    /// Space between slots side by side, and between those on top of each
+    /// other, in canvas pixels.
+    pub gap_x: f32,
+    pub gap_y: f32,
+    /// Spread the slots out as far as the canvas allows instead. Their size is
+    /// picked first.
+    pub auto_gap_x: bool,
+    pub auto_gap_y: bool,
     /// Distance from the canvas edges in canvas pixels.
     pub margin: f32,
     /// Ratio of rectangular slots; see [`SlotLayout::aspect`].
@@ -200,13 +200,27 @@ pub struct SlotLayout {
     pub name_side: NameSide,
     /// Name text size in canvas pixels.
     pub name_px: f32,
-    /// Distance in canvas pixels between the name and the border next to it.
-    pub name_gap: f32,
+    /// Keep [`SlotLayout::name_px`] at what [`name_px_auto`] picks.
+    pub auto_name_px: bool,
+    /// How far names are from the edges they are at, across and down, in
+    /// canvas pixels. Where a name is centred: how far off the middle, to the
+    /// right or down.
+    pub name_x: f32,
+    pub name_y: f32,
+    /// Write names from top to bottom, one letter under another.
+    pub name_vertical: bool,
     pub name_color: NameColor,
+    /// Colour of the outline, if any.
+    pub name_outline: Option<NameColor>,
     /// Font family for names; `None` for the default.
     pub name_font: Option<String>,
     pub name_weight: NameWeight,
     pub no_face: NoFace,
+    /// Most slots next to each other, and on top of each other; as many as
+    /// fit when `None`. If both are too few for everyone, the one along the
+    /// rows or columns counts.
+    pub max_x: Option<u8>,
+    pub max_y: Option<u8>,
 }
 
 impl LayoutKind {
@@ -224,25 +238,41 @@ impl LayoutKind {
         LayoutKind::BottomRight,
     ];
 
-    /// Slots run in rows (along the top or bottom edge) rather than columns.
-    pub fn is_row(self) -> bool {
-        !matches!(
-            self,
-            LayoutKind::Left | LayoutKind::Right | LayoutKind::Grid
-        )
+    /// Column (0 left, 1 middle, 2 right) and row (0 top, 1 middle, 2 bottom).
+    fn spot(self) -> (usize, usize) {
+        let i = Self::BOARD.iter().position(|&k| k == self).unwrap_or(4);
+        (i % 3, i / 3)
+    }
+
+    pub fn is_corner(self) -> bool {
+        let (col, row) = self.spot();
+        col != 1 && row != 1
+    }
+
+    /// Slots at the left and right stand on top of each other unless told
+    /// otherwise.
+    fn stacks(self) -> bool {
+        matches!(self, LayoutKind::Left | LayoutKind::Right)
     }
 }
 
-/// Smallest and largest space between slots the editor allows.
-pub const GAP_RANGE: (f32, f32) = (0.0, 120.0);
+/// Space between slots is never in the way up to here: slots that are sized to
+/// fit make room for it.
+const GAP_ROOM: f32 = 120.0;
+/// Least space between slots that are spread out, unless less is asked for.
+const GAP_LEAST: f32 = 12.0;
 
 impl Default for SlotLayout {
     fn default() -> Self {
         Self {
             kind: LayoutKind::Bottom,
+            stacked: None,
             auto_size: true,
             slot_size: 260.0,
-            gap: 12.0,
+            gap_x: 12.0,
+            gap_y: 12.0,
+            auto_gap_x: false,
+            auto_gap_y: false,
             margin: 24.0,
             aspect: Aspect::SQUARE,
             shape: SlotShape::Rect,
@@ -250,16 +280,38 @@ impl Default for SlotLayout {
             name_pos: NamePos::BottomLeft,
             name_side: NameSide::Inside,
             name_px: 24.0,
-            name_gap: 12.0,
+            auto_name_px: false,
+            name_x: NAME_GAP,
+            name_y: NAME_GAP,
+            name_vertical: false,
             name_color: NameColor::default(),
+            name_outline: None,
             name_font: None,
             name_weight: NameWeight::default(),
             no_face: NoFace::Hide,
+            max_x: None,
+            max_y: None,
         }
     }
 }
 
 impl SlotLayout {
+    /// Slots go on top of each other, see [`SlotLayout::stacked`].
+    pub fn is_stacked(&self) -> bool {
+        self.stacked.unwrap_or(self.kind.stacks())
+    }
+
+    /// The layout with the slots moved to `kind`. Corners keep the direction
+    /// chosen; along an edge slots follow it at first.
+    pub fn moved_to(&self, kind: LayoutKind) -> Self {
+        let keep = kind == self.kind || kind.is_corner() && self.kind.is_corner();
+        Self {
+            kind,
+            stacked: self.stacked.filter(|_| keep),
+            ..self.clone()
+        }
+    }
+
     /// The ratio slots really get: circles are always square.
     pub fn aspect(&self) -> Aspect {
         match self.shape {
@@ -275,17 +327,76 @@ impl SlotLayout {
             return None;
         }
         match self.name_pos.grid() {
+            (0, 1) => Some(Side::Left),
+            (2, 1) => Some(Side::Right),
+            (1, 1) => None,
+            (0, _) if self.name_side == NameSide::Beside => Some(Side::Left),
+            (2, _) if self.name_side == NameSide::Beside => Some(Side::Right),
             (_, 0) => Some(Side::Top),
-            (_, 2) => Some(Side::Bottom),
-            (0, _) => Some(Side::Left),
-            (2, _) => Some(Side::Right),
-            _ => None,
+            _ => Some(Side::Bottom),
         }
+    }
+
+    /// Whether names keep to an edge across and down, rather than to the
+    /// middle.
+    pub fn name_at_edge(&self) -> (bool, bool) {
+        let (col, row) = self.name_pos.grid();
+        let out = SlotLayout {
+            names: true,
+            ..self.clone()
+        };
+        match out.name_strip() {
+            Some(s) if s.is_vertical() => (col != 1, true),
+            Some(_) => (true, row != 1),
+            None => (col != 1, row != 1),
+        }
+    }
+
+    /// Puts names at `pos`, over the video or `outside` it: at a corner above
+    /// or below it, or beside it when written downwards. Nothing is outside in
+    /// the middle, so names go below then.
+    pub fn put_name(&mut self, pos: NamePos, outside: bool) {
+        let (pos, side) = match (outside, self.name_vertical) {
+            (false, _) => (pos, NameSide::Inside),
+            (true, down) => (
+                match pos {
+                    NamePos::Center => NamePos::Bottom,
+                    p => p,
+                },
+                if down {
+                    NameSide::Beside
+                } else {
+                    NameSide::Outside
+                },
+            ),
+        };
+        self.move_name(pos, side);
+    }
+
+    /// Puts names at `pos`, and as far from the edges there as they were from
+    /// those before.
+    pub fn move_name(&mut self, pos: NamePos, side: NameSide) {
+        let gap = match (self.name_strip(), self.name_at_edge()) {
+            (Some(s), _) if !s.is_vertical() => self.name_x,
+            (Some(_), _) | (_, (_, true)) => self.name_y,
+            (None, (true, false)) => self.name_x,
+            (None, (false, false)) => NAME_GAP,
+        };
+        (self.name_pos, self.name_side) = (pos, side);
+        let now = self.name_at_edge();
+        // Past an edge only the distance from it counts.
+        let (x, y) = match self.name_strip() {
+            Some(s) if s.is_vertical() => (0.0, gap),
+            Some(_) => (gap, 0.0),
+            None => (gap, gap),
+        };
+        self.name_x = if now.0 { x } else { 0.0 };
+        self.name_y = if now.1 { y } else { 0.0 };
     }
 }
 
-/// Smallest and largest slot width the editor allows.
-pub const SLOT_SIZE_RANGE: (f32, f32) = (120.0, 1000.0);
+/// Smallest and largest slot width the editor allows; see also [`size_max`].
+pub const SLOT_SIZE_RANGE: (f32, f32) = (120.0, CANVAS.0);
 
 /// With [`SlotLayout::auto_size`], an edge bar's video never reaches further
 /// into the canvas than this (about a quarter of its height), so the game
@@ -295,14 +406,26 @@ pub const AUTO_MAX_DEPTH: f32 = 300.0;
 /// Smallest and largest name text the editor allows, in canvas pixels.
 pub const NAME_PX_RANGE: (f32, f32) = (10.0, 120.0);
 
-/// Smallest and largest distance between a name and the border next to it.
-pub const NAME_GAP_RANGE: (f32, f32) = (0.0, 100.0);
+/// Largest distance of a name past the slot from it.
+const NAME_GAP_MAX: f32 = 100.0;
+
+/// Most of the video's height a line of [`name_px_auto`] takes.
+const NAME_AUTO_TALL: f32 = 0.16;
+
+/// The distance names start with.
+const NAME_GAP: f32 = 12.0;
+
+/// Most slots next to each other the editor lets one ask for.
+pub const MAX_SLOTS: u8 = 20;
 
 /// Height of a line of text relative to its size.
-const LINE: f32 = 1.3;
+const NAME_LINE: f32 = 1.3;
 
-/// Names beside a slot get at most this much width; longer ones are cut.
-const NAME_MAX_WIDTH: f32 = 400.0;
+/// From one letter to the one under it, relative to their size.
+const LETTER_LINE: f32 = 1.05;
+
+/// Names past a slot get at most this much room; longer ones are cut.
+const NAME_MAX_LEN: f32 = 400.0;
 
 /// An axis-aligned rectangle in canvas pixels. Fractional values are kept on
 /// purpose: the compositor samples sub-pixel crops so motion stays smooth.
@@ -322,8 +445,19 @@ impl Rect {
         self.y + self.h
     }
 
+    /// The smallest one around both.
+    pub fn union(&self, o: &Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect {
+            x,
+            y,
+            w: self.right().max(o.right()) - x,
+            h: self.bottom().max(o.bottom()) - y,
+        }
+    }
+
     /// Less `l`, `t`, `r` and `b` at the sides; never below 1 px.
-    fn inset(&self, l: f32, t: f32, r: f32, b: f32) -> Rect {
+    pub fn inset(&self, l: f32, t: f32, r: f32, b: f32) -> Rect {
         Rect {
             x: self.x + l,
             y: self.y + t,
@@ -368,6 +502,15 @@ pub struct FrameEdges {
 }
 
 impl FrameEdges {
+    fn at_mut(&mut self, side: Side) -> &mut f32 {
+        match side {
+            Side::Left => &mut self.left,
+            Side::Top => &mut self.top,
+            Side::Right => &mut self.right,
+            Side::Bottom => &mut self.bottom,
+        }
+    }
+
     pub fn at(&self, side: Side) -> f32 {
         match side {
             Side::Left => self.left,
@@ -411,8 +554,8 @@ impl From<FrameEdges> for FrameInfo {
 /// What the slots have to make room for besides the video.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Around {
-    /// Width of the widest name (see [`name_width`]).
-    pub name_width: f32,
+    /// Length of the longest name (see [`name_length`]).
+    pub name_len: f32,
     /// The frame laid over the slots, if any.
     pub frame: Option<FrameInfo>,
 }
@@ -428,6 +571,22 @@ pub struct Slot {
     pub frame: Rect,
     /// The name is aligned in here (see [`Placement::align`]).
     pub name: Rect,
+}
+
+impl Slot {
+    /// All that is drawn for it.
+    pub fn whole(&self) -> Rect {
+        self.video.union(&self.frame).union(&self.name)
+    }
+
+    pub fn posed(&self, pose: &Pose) -> Slot {
+        Slot {
+            card: pose.apply(self.card),
+            video: pose.apply(self.video),
+            frame: pose.apply(self.frame),
+            name: pose.apply(self.name),
+        }
+    }
 }
 
 /// Stretches the two parts of a frame picture separately, so that the edge of
@@ -453,6 +612,34 @@ pub struct Placement {
     /// How far the frame is stretched out of its own proportions: 1 for not at
     /// all, 2 for twice as wide or tall as drawn.
     pub stretch: f32,
+    /// Least and most that [`SlotLayout::name_x`] and [`SlotLayout::name_y`]
+    /// do something: names stop where they touch the other end.
+    pub name_range: [(f32, f32); 2],
+    /// Space between slots across and down, and the most there can be before
+    /// they have to shrink or leave the canvas.
+    pub gap: [f32; 2],
+    pub gap_max: [f32; 2],
+    /// Most slots next to each other and on top of each other.
+    pub lines: [usize; 2],
+}
+
+/// The letters of `name`, to write under each other.
+pub fn letters(name: &str) -> Vec<&str> {
+    use unicode_segmentation::UnicodeSegmentation;
+    name.trim().graphemes(true).collect()
+}
+
+/// Distance from one letter to the next of a name of `px` written downwards.
+pub fn letter_line(px: f32) -> f32 {
+    px * LETTER_LINE
+}
+
+/// Roughly how long `name` is in bold text of `px`, across or downwards.
+pub fn name_length(name: &str, px: f32, vertical: bool) -> f32 {
+    match vertical {
+        true => (letters(name).len() as f32 * letter_line(px)).ceil(),
+        false => name_width(name, px),
+    }
 }
 
 /// Roughly how wide `name` is in bold text of `px`; rather too wide than cut.
@@ -462,6 +649,7 @@ pub fn name_width(name: &str, px: f32) -> f32 {
         .map(|c| match c {
             'A'..='Z' | '@' | '%' => 0.78,
             'a'..='z' | '0'..='9' => 0.64,
+            '#' | '$' | '&' | '+' | '<' | '=' | '>' | '~' | '_' => 0.72,
             ' '..='~' => 0.45,
             _ => 1.02,
         })
@@ -480,11 +668,10 @@ struct Card {
 
 #[derive(Clone, Copy)]
 enum Strip {
-    /// `fixed` pixels plus `share` of the whole card: the border around the
-    /// name grows with the card.
-    Open { fixed: f32, share: f32 },
-    /// The frame's own name plate: `fixed` pixels plus `per` of the video's
-    /// width, but at least `least` of it, so a plate is not squashed.
+    /// This many pixels.
+    Open(f32),
+    /// The frame's own name plate: `least` of the video's width, as drawn, or
+    /// what its text needs: `fixed` pixels plus `per` of that width.
     Plate { fixed: f32, per: f32, least: f32 },
 }
 
@@ -497,7 +684,7 @@ impl Card {
     fn size(&self, w: f32) -> (f32, f32) {
         let h = w / self.ratio;
         let grow = |len: f32| match self.strip {
-            Strip::Open { fixed, share } => (len + fixed) / (1.0 - share),
+            Strip::Open(fixed) => len + fixed,
             Strip::Plate { fixed, per, least } => len + (fixed + per * w).max(least * w),
         };
         if self.is_vertical() {
@@ -511,7 +698,7 @@ impl Card {
     fn fit(&self, max_w: f32, max_h: f32) -> f32 {
         // `per_w`: length of the video along the strip's side per width.
         let shrink = |len: f32, per_w: f32| match self.strip {
-            Strip::Open { fixed, share } => (len * (1.0 - share) - fixed) / per_w,
+            Strip::Open(fixed) => (len - fixed) / per_w,
             Strip::Plate { fixed, per, least } => {
                 ((len - fixed) / (per_w + per)).min(len / (per_w + least))
             }
@@ -534,40 +721,123 @@ fn off_by(a: f32, b: f32) -> f32 {
     }
 }
 
+/// The widest slots can be for `count` of them to stay on the canvas.
+pub fn size_max(layout: &SlotLayout, count: usize, around: &Around) -> f32 {
+    let widest = SlotLayout {
+        auto_size: false,
+        slot_size: SLOT_SIZE_RANGE.1,
+        ..layout.clone()
+    };
+    let placed = arrange(&widest, count, around);
+    placed
+        .slots
+        .first()
+        .map_or(SLOT_SIZE_RANGE.1, |s| s.video.w)
+}
+
+/// The biggest name text with which the longest name still fits its slot whole,
+/// a line being at most `tall` of the video's height. `len` tells how long the
+/// longest name is at a size.
+fn fitting_name_px(
+    layout: &SlotLayout,
+    count: usize,
+    frame: Option<FrameInfo>,
+    len: &dyn Fn(f32) -> f32,
+    tall: f32,
+) -> f32 {
+    let fits = |px: f32| {
+        let layout = SlotLayout {
+            name_px: px,
+            ..layout.clone()
+        };
+        let name_len = len(px);
+        let placed = arrange(&layout, count, &Around { name_len, frame });
+        placed.slots.first().is_none_or(|s| {
+            let room = match layout.name_vertical {
+                true => s.name.h,
+                false => s.name.w,
+            };
+            room + 0.5 >= name_len && px * NAME_LINE <= tall * s.video.h
+        })
+    };
+    let (mut least, mut over) = (NAME_PX_RANGE.0 as u32, NAME_PX_RANGE.1 as u32 + 1);
+    while over - least > 1 {
+        let px = (least + over) / 2;
+        match fits(px as f32) {
+            true => least = px,
+            false => over = px,
+        }
+    }
+    least as f32
+}
+
+/// The biggest name text that is not cut off.
+pub fn name_px_max(
+    layout: &SlotLayout,
+    count: usize,
+    frame: Option<FrameInfo>,
+    len: &dyn Fn(f32) -> f32,
+) -> f32 {
+    fitting_name_px(layout, count, frame, len, 1.0)
+}
+
+/// The same without short names covering the face.
+pub fn name_px_auto(
+    layout: &SlotLayout,
+    count: usize,
+    frame: Option<FrameInfo>,
+    len: &dyn Fn(f32) -> f32,
+) -> f32 {
+    fitting_name_px(layout, count, frame, len, NAME_AUTO_TALL)
+}
+
 /// Places `count` slots, in on-air order.
 pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement {
     if count == 0 {
         return Placement::default();
     }
     let ratio = layout.aspect().ratio();
-    let line = layout.name_px * LINE;
-    let name_gap = layout.name_gap.max(0.0);
+    let line = layout.name_px * NAME_LINE;
+    let long = around.name_len.clamp(line, NAME_MAX_LEN.max(line));
+    // The longest name's width and height.
+    let text = match layout.name_vertical {
+        true => (line, long),
+        false => (long, line),
+    };
     let side = layout.name_strip();
+    // Past the slot: from the video to the name.
+    let name_gap = match side {
+        Some(s) if s.is_vertical() => layout.name_y,
+        _ => layout.name_x,
+    }
+    .max(0.0);
     let frame = around.frame.unwrap_or(FrameEdges::default().into());
-    let edges = frame.edges;
+    let mut edges = frame.edges;
     let plate = side.is_some_and(|s| edges.has_plate(s));
-    // A ring stretched over a circle and a name would no longer be round.
-    let wraps = around.frame.is_some() && (layout.shape == SlotShape::Rect || plate);
+    if let Some(s) = side.filter(|_| plate && layout.shape == SlotShape::Circle) {
+        // A border may go on between a round opening and the plate: the plate
+        // begins where the opening's part of the picture is as wide and tall
+        // as the video is.
+        let part = match s.is_vertical() {
+            true => frame.ratio / ratio,
+            false => ratio / frame.ratio,
+        };
+        let drawn = edges.at(s);
+        *edges.at_mut(s) = (1.0 - part).clamp(drawn - edges.at(s.opposite()), drawn);
+    }
 
     let card = match side {
         None => Card {
             ratio,
             side,
-            strip: Strip::Open {
-                fixed: 0.0,
-                share: 0.0,
-            },
+            strip: Strip::Open(0.0),
         },
         Some(s) => {
-            let text = if s.is_vertical() {
-                line
-            } else {
-                around.name_width.clamp(line, NAME_MAX_WIDTH)
-            };
+            let text = if s.is_vertical() { text.1 } else { text.0 };
             let strip = if plate {
-                // The plate keeps the picture's proportions, within reason:
-                // it has to hold the text, its distance on both sides and a
-                // border as thin as the thinnest one. In picture heights:
+                // The plate keeps the picture's proportions, unless it is too
+                // small for the text and a border as thin as the thinnest
+                // one. In picture heights:
                 let rim = [Side::Left, Side::Top, Side::Right, Side::Bottom]
                     .into_iter()
                     .filter(|&b| b != s)
@@ -577,38 +847,68 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
                 // Pixels per picture height for each pixel of video width.
                 let scale = 1.0 / if s.is_vertical() { frame.ratio } else { ratio };
                 Strip::Plate {
-                    fixed: text + 2.0 * name_gap,
-                    per: 2.0 * rim * scale,
-                    least: 0.8 * drawn * scale,
-                }
-            } else if wraps {
-                Strip::Open {
-                    fixed: text + 2.0 * name_gap,
-                    share: edges.at(s).clamp(0.0, 0.5),
+                    fixed: text,
+                    per: rim * scale,
+                    least: drawn * scale,
                 }
             } else {
-                Strip::Open {
-                    fixed: text + name_gap,
-                    share: 0.0,
-                }
+                Strip::Open(text + name_gap.min(NAME_GAP_MAX))
             };
             Card { ratio, side, strip }
         }
     };
 
     let (cw, ch) = CANVAS;
-    let gap = layout.gap.max(0.0);
+    let asked = |gap: f32, auto: bool| match auto {
+        true => gap.clamp(0.0, GAP_LEAST),
+        false => gap.max(0.0),
+    };
+    let mut gap = (
+        asked(layout.gap_x, layout.auto_gap_x),
+        asked(layout.gap_y, layout.auto_gap_y),
+    );
     let margin = layout.margin.max(0.0).min(cw.min(ch) / 2.0 - 1.0);
     let manual = (!layout.auto_size).then_some(layout.slot_size);
-    let (video_w, spots) = match layout.kind {
-        LayoutKind::Grid => grid(count, manual, &card, gap, margin),
-        kind => {
-            let size = manual.unwrap_or_else(|| auto_edge_size(kind, count, &card, gap, margin));
-            edge(kind, count, size, &card, gap, margin)
+    let Spots {
+        video_w,
+        spots,
+        gap,
+        gap_max,
+        lines,
+    } = loop {
+        let spots = match layout.kind {
+            LayoutKind::Grid => grid(layout, count, manual, &card, gap, margin),
+            kind => {
+                let lines = Lines::new(layout, count);
+                let size =
+                    manual.unwrap_or_else(|| auto_edge_size(kind, &lines, &card, gap, margin));
+                edge(layout, &lines, size, &card, gap, margin)
+            }
+        };
+        // A wide space set for a few slots gives way once there are more.
+        let wide = gap.0.max(gap.1);
+        if spots.video_w >= SLOT_SIZE_RANGE.0 || wide <= GAP_ROOM {
+            break spots;
         }
+        let less = |gap: f32| match gap == wide {
+            true => (gap * 0.9).max(GAP_ROOM),
+            false => gap,
+        };
+        gap = (less(gap.0), less(gap.1));
     };
     let (card_w, card_h) = card.size(video_w);
     let video_h = video_w / ratio;
+    // Names start against the video and can go as far as the plate does.
+    let (name_gap, most) = match card.strip {
+        Strip::Plate { fixed, per, .. } => {
+            let long = (card_w - video_w).max(card_h - video_h);
+            let room = (long - fixed - per * video_w).max(0.0);
+            (name_gap.min(room), room)
+        }
+        Strip::Open(_) => (name_gap.min(NAME_GAP_MAX), NAME_GAP_MAX),
+    };
+    let (col, row) = layout.name_pos.grid();
+    let mut name_range = [(0.0, most); 2];
 
     let slots = spots
         .into_iter()
@@ -634,7 +934,14 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
                 h: video_h,
             };
             let name = match side {
-                None => inside_box(&video, &edges, layout.shape, name_gap, line),
+                None => {
+                    let mut r = inside_box(&video, &edges, layout.shape);
+                    name_range = [
+                        slide(&mut r.x, &mut r.w, text.0, col, layout.name_x),
+                        slide(&mut r.y, &mut r.h, text.1, row, layout.name_y),
+                    ];
+                    r
+                }
                 Some(s) => {
                     let strip = match s {
                         Side::Left => whole.inset(0.0, 0.0, video_w, 0.0),
@@ -642,10 +949,9 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
                         Side::Top => whole.inset(0.0, 0.0, 0.0, video_h),
                         Side::Bottom => whole.inset(0.0, video_h, 0.0, 0.0),
                     };
-                    // The border under the name, unless it is a plate: that
-                    // has a border on both sides, so the middle is the middle.
+                    // The frame goes on at the ends of a plate, and past it.
                     let border = |b: Side| {
-                        if !wraps || (plate && b == s) {
+                        if !plate {
                             0.0
                         } else if b.is_vertical() {
                             edges.at(b) * card_h
@@ -653,43 +959,65 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
                             edges.at(b) * card_w
                         }
                     };
-                    let far = if wraps { name_gap } else { 0.0 };
+                    let end = if plate { layout.name_px * 0.3 } else { 0.0 };
+                    let far = match card.strip {
+                        Strip::Plate { fixed, .. } if s.is_vertical() => {
+                            (strip.h - name_gap - fixed).max(0.0)
+                        }
+                        Strip::Plate { per, .. } => per * video_w,
+                        Strip::Open(_) => 0.0,
+                    };
                     let (l, t, r, b) = match s {
                         Side::Top => (
-                            border(Side::Left) + far,
-                            border(s) + far,
-                            border(Side::Right) + far,
+                            border(Side::Left) + end,
+                            far,
+                            border(Side::Right) + end,
                             name_gap,
                         ),
                         Side::Bottom => (
-                            border(Side::Left) + far,
+                            border(Side::Left) + end,
                             name_gap,
-                            border(Side::Right) + far,
-                            border(s) + far,
+                            border(Side::Right) + end,
+                            far,
                         ),
-                        Side::Left => (border(s) + far, 0.0, name_gap, 0.0),
-                        Side::Right => (name_gap, 0.0, border(s) + far, 0.0),
+                        Side::Left => (
+                            far,
+                            border(Side::Top) + end,
+                            name_gap,
+                            border(Side::Bottom) + end,
+                        ),
+                        Side::Right => (
+                            name_gap,
+                            border(Side::Top) + end,
+                            far,
+                            border(Side::Bottom) + end,
+                        ),
                     };
-                    strip.inset(l, t, r, b)
+                    let mut r = strip.inset(l, t, r, b);
+                    // Along the edge.
+                    if s.is_vertical() {
+                        name_range[0] = slide(&mut r.x, &mut r.w, text.0, col, layout.name_x);
+                    } else {
+                        name_range[1] = slide(&mut r.y, &mut r.h, text.1, row, layout.name_y);
+                    }
+                    r
                 }
             };
             Slot {
                 card: whole,
                 video,
-                frame: if wraps { whole } else { video },
+                frame: if plate { whole } else { video },
                 name,
             }
         })
         .collect();
 
-    let (col, row) = layout.name_pos.grid();
     let align = match side {
         None => (col, row),
         Some(Side::Top | Side::Bottom) => (col, 1),
-        // Beside a bare slot names keep close to it.
-        Some(_) if wraps => (1, 1),
-        Some(Side::Left) => (2, 1),
-        Some(Side::Right) => (0, 1),
+        // Beside a slot names keep close to it.
+        Some(Side::Left) => (2, row),
+        Some(Side::Right) => (0, row),
     };
     let split = side.filter(|_| plate).map(|s| {
         let (strip, len) = if s.is_vertical() {
@@ -716,42 +1044,32 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
         // middle counts, not on the whole.
         let clear = match layout.shape {
             SlotShape::Rect => frame.clear,
-            SlotShape::Circle => edges,
+            SlotShape::Circle => frame.edges,
         };
-        // The part of the picture over the video, and its size on the canvas.
-        let (mut part, mut size) = ((1.0, 1.0), (video_w, video_h));
-        match side.filter(|_| wraps) {
-            Some(s) if plate => {
-                let left = 1.0 - edges.at(s);
-                part = if s.is_vertical() {
-                    (1.0, left)
-                } else {
-                    (left, 1.0)
-                };
-                let name = if s.is_vertical() {
-                    off_by((card_h - video_h) / card_w, 1.0 / drawn(1.0, edges.at(s)))
-                } else {
-                    off_by((card_w - video_w) / card_h, drawn(edges.at(s), 1.0))
-                };
-                stretch = name;
-            }
-            Some(_) => size = (card_w, card_h),
-            None => {}
-        }
-        stretch = off_by(size.0 / size.1, drawn(part.0, part.1)).max(stretch);
-        let over = |b: Side| {
-            let (part, size, video) = if b.is_vertical() {
-                (part.1, size.1, video_h)
+        // The part of the picture over the video.
+        let mut part = (1.0, 1.0);
+        if let Some(s) = side.filter(|_| plate) {
+            let left = 1.0 - edges.at(s);
+            part = if s.is_vertical() {
+                (1.0, left)
             } else {
-                (part.0, size.0, video_w)
+                (left, 1.0)
             };
-            let share = match side.filter(|_| wraps) {
+            stretch = if s.is_vertical() {
+                off_by((card_h - video_h) / card_w, 1.0 / drawn(1.0, edges.at(s)))
+            } else {
+                off_by((card_w - video_w) / card_h, drawn(edges.at(s), 1.0))
+            };
+        }
+        stretch = off_by(video_w / video_h, drawn(part.0, part.1)).max(stretch);
+        let over = |b: Side| {
+            let part = if b.is_vertical() { part.1 } else { part.0 };
+            let share = match side.filter(|_| plate) {
                 // Towards the name only what pokes out of the plate counts.
-                Some(s) if s == b && plate => clear.at(b) - edges.at(b),
-                Some(s) if s == b => 0.0,
+                Some(s) if s == b => clear.at(b) - edges.at(b),
                 _ => clear.at(b),
             };
-            (share / part * size / video).clamp(0.0, 0.3)
+            (share / part).clamp(0.0, 0.3)
         };
         covered = FrameEdges {
             left: over(Side::Left),
@@ -766,14 +1084,36 @@ pub fn arrange(layout: &SlotLayout, count: usize, around: &Around) -> Placement 
         split,
         covered,
         stretch,
+        name_range,
+        gap: gap.into(),
+        gap_max,
+        lines,
     }
 }
 
-/// Where a name inside the video goes: within the frame's border, `gap` from
-/// it (less if that leaves no room for the text). For a circle, the square
-/// inscribed in it.
-fn inside_box(video: &Rect, edges: &FrameEdges, shape: SlotShape, gap: f32, line: f32) -> Rect {
-    let clear = match shape {
+/// Moves a name `text` long within `len` from `start` by `gap`: away from the
+/// edge it is at, or off the middle (`at` 1). It stops at the ends; the range
+/// that leaves is returned.
+fn slide(start: &mut f32, len: &mut f32, text: f32, at: u8, gap: f32) -> (f32, f32) {
+    let free = (*len - text).max(0.0);
+    let (least, most) = match at {
+        1 => (-free / 2.0, free / 2.0),
+        _ => (0.0, free),
+    };
+    let gap = gap.clamp(least, most);
+    if at != 2 {
+        *start += gap;
+    }
+    if at != 1 {
+        *len -= gap;
+    }
+    (least, most)
+}
+
+/// Where a name inside the video goes: within the frame's border. For a
+/// circle, the square inscribed in it.
+fn inside_box(video: &Rect, edges: &FrameEdges, shape: SlotShape) -> Rect {
+    match shape {
         SlotShape::Rect => video.inset(
             edges.left * video.w,
             edges.top * video.h,
@@ -787,45 +1127,143 @@ fn inside_box(video: &Rect, edges: &FrameEdges, shape: SlotShape, gap: f32, line
             let (l, t) = ((video.w - s) / 2.0, (video.h - s) / 2.0);
             video.inset(l, t, l, t)
         }
-    };
-    let across = gap.min(clear.w / 4.0);
-    let down = gap.min((clear.h - line) / 2.0).max(0.0);
-    clear.inset(across, down, across, down)
+    }
 }
 
-/// Largest video width that puts all `count` slots in one line along the edge
-/// without the video reaching deeper than [`AUTO_MAX_DEPTH`].
-fn auto_edge_size(kind: LayoutKind, count: usize, card: &Card, gap: f32, margin: f32) -> f32 {
+/// How slots along an edge may be split into lines.
+struct Lines {
+    count: usize,
+    /// Most slots in one.
+    long: usize,
+    /// Most lines, if the user said so.
+    most: Option<usize>,
+    /// They are columns rather than rows.
+    stacked: bool,
+}
+
+impl Lines {
+    fn new(layout: &SlotLayout, count: usize) -> Self {
+        let limit = |max: Option<u8>| max.map(|m| usize::from(m.max(1)));
+        let (x, y) = (limit(layout.max_x), limit(layout.max_y));
+        let stacked = layout.is_stacked();
+        let (long, most) = if stacked { (y, x) } else { (x, y) };
+        let long = long.unwrap_or(usize::MAX);
+        Self {
+            count,
+            long,
+            // Everyone gets a place.
+            most: most.map(|m| m.max(count.div_ceil(long))),
+            stacked,
+        }
+    }
+}
+
+/// Largest video width that puts all slots along the edge, in one line unless
+/// the user wants more, without the video reaching deeper than
+/// [`AUTO_MAX_DEPTH`].
+fn auto_edge_size(
+    kind: LayoutKind,
+    lines: &Lines,
+    card: &Card,
+    gap: (f32, f32),
+    margin: f32,
+) -> f32 {
+    let least = lines.count.div_ceil(lines.long);
+    (least..=lines.most.unwrap_or(least))
+        .map(|n| {
+            let long = lines.count.div_ceil(n);
+            auto_lines_size(kind, lines.stacked, long, n, card, gap, margin)
+        })
+        .fold(0.0, f32::max)
+}
+
+/// The same for `lines` lines of at most `count` slots.
+fn auto_lines_size(
+    kind: LayoutKind,
+    stacked: bool,
+    count: usize,
+    lines: usize,
+    card: &Card,
+    (gap_x, gap_y): (f32, f32),
+    margin: f32,
+) -> f32 {
     let (cw, ch) = CANVAS;
     let n = count.max(1) as f32;
-    if kind.is_row() {
-        // A corner keeps to its half of the edge.
-        let corner = !matches!(kind, LayoutKind::Top | LayoutKind::Bottom);
-        let span = if corner {
+    let deep = |len: f32, gap: f32| match lines {
+        1 => f32::INFINITY,
+        _ => (len - 2.0 * margin - (lines as f32 - 1.0) * gap) / lines as f32,
+    };
+    if !stacked {
+        // At the left or right a row keeps to its half.
+        let span = if kind.spot().0 != 1 {
             cw / 2.0 - margin
         } else {
             cw - 2.0 * margin
         };
-        let each = (span - (n - 1.0) * gap) / n;
-        card.fit(each, f32::INFINITY)
+        let each = (span - (n - 1.0) * gap_x) / n;
+        card.fit(each, deep(ch, gap_y))
             .min(AUTO_MAX_DEPTH * card.ratio)
     } else {
-        let each = (ch - 2.0 * margin - (n - 1.0) * gap) / n;
-        card.fit(f32::INFINITY, each).min(AUTO_MAX_DEPTH)
+        let each = (ch - 2.0 * margin - (n - 1.0) * gap_y) / n;
+        card.fit(deep(cw, gap_x), each).min(AUTO_MAX_DEPTH)
     }
 }
 
-/// Video width and the top-left of every card.
-type Spots = (f32, Vec<(f32, f32)>);
+/// Where the cards go.
+struct Spots {
+    video_w: f32,
+    /// The top-left of every card.
+    spots: Vec<(f32, f32)>,
+    /// See [`Placement::gap`].
+    gap: (f32, f32),
+    gap_max: [f32; 2],
+    /// See [`Placement::lines`].
+    lines: [usize; 2],
+}
 
-fn grid(count: usize, max_w: Option<f32>, card: &Card, gap: f32, margin: f32) -> Spots {
+/// Space there can be between `n` cards `len` long next to each other within
+/// `span`.
+fn room_between(span: f32, len: f32, n: usize) -> Option<f32> {
+    (n > 1).then(|| ((span - n as f32 * len) / (n as f32 - 1.0)).max(0.0))
+}
+
+/// The space between slots to use and the most there can be, across and down,
+/// when `gap` was reckoned with and there is `room` for that much.
+fn spread(layout: &SlotLayout, gap: (f32, f32), room: [Option<f32>; 2]) -> ((f32, f32), [f32; 2]) {
+    let gap = [gap.0, gap.1];
+    let auto = [layout.auto_gap_x, layout.auto_gap_y];
+    let used = [0, 1].map(|i| match auto[i] {
+        true => room[i].unwrap_or(gap[i]).max(gap[i]),
+        false => gap[i],
+    });
+    let most = [0, 1].map(|i| {
+        // Slots sized to fit make room.
+        let least = if layout.auto_size { GAP_ROOM } else { 0.0 };
+        room[i].unwrap_or(GAP_ROOM).max(least).max(used[i])
+    });
+    (used.into(), most)
+}
+
+fn grid(
+    layout: &SlotLayout,
+    count: usize,
+    max_w: Option<f32>,
+    card: &Card,
+    (gap_x, gap_y): (f32, f32),
+    margin: f32,
+) -> Spots {
     let (cw, ch) = CANVAS;
+    let most = |max: Option<u8>| max.map_or(usize::MAX, |m| usize::from(m.max(1)));
+    let most_cols = most(layout.max_x).min(count);
+    // Everyone gets a place.
+    let most_rows = most(layout.max_y).max(count.div_ceil(most_cols));
     // Pick the column count that yields the widest slot that still fits.
-    let (cols, rows, w) = (1..=count)
+    let (cols, rows, w) = (1..=most_cols)
+        .filter(|cols| count.div_ceil(*cols) <= most_rows)
         .map(|cols| {
             let rows = count.div_ceil(cols);
-            let each_w = (cw - 2.0 * margin - (cols as f32 - 1.0) * gap) / cols as f32;
-            let each_h = (ch - 2.0 * margin - (rows as f32 - 1.0) * gap) / rows as f32;
+            let each_w = (cw - 2.0 * margin - (cols as f32 - 1.0) * gap_x) / cols as f32;
+            let each_h = (ch - 2.0 * margin - (rows as f32 - 1.0) * gap_y) / rows as f32;
             (cols, rows, card.fit(each_w, each_h))
         })
         .fold((1, count, 0.0_f32), |best, cand| {
@@ -834,34 +1272,73 @@ fn grid(count: usize, max_w: Option<f32>, card: &Card, gap: f32, margin: f32) ->
 
     let video_w = max_w.map_or(w, |m| w.min(m.clamp(SLOT_SIZE_RANGE.0, SLOT_SIZE_RANGE.1)));
     let (w, h) = card.size(video_w);
-    let total_h = rows as f32 * h + (rows as f32 - 1.0) * gap;
+    let cols = match layout.is_stacked() {
+        true => count.div_ceil(rows),
+        false => cols,
+    };
+    let room = [
+        room_between(cw - 2.0 * margin, w, cols),
+        room_between(ch - 2.0 * margin, h, rows),
+    ];
+    let ((gap_x, gap_y), gap_max) = spread(layout, (gap_x, gap_y), room);
+    let placed = |spots| Spots {
+        video_w,
+        spots,
+        gap: (gap_x, gap_y),
+        gap_max,
+        lines: [cols, rows],
+    };
+    let total_h = rows as f32 * h + (rows as f32 - 1.0) * gap_y;
     let y0 = (ch - total_h) / 2.0;
+
+    if layout.is_stacked() {
+        // Column by column.
+        let total_w = cols as f32 * w + (cols as f32 - 1.0) * gap_x;
+        let x0 = (cw - total_w) / 2.0;
+        let spots = (0..count)
+            .map(|i| {
+                let col = i / rows;
+                let in_col = rows.min(count - col * rows);
+                let col_h = in_col as f32 * h + (in_col as f32 - 1.0) * gap_y;
+                (
+                    x0 + col as f32 * (w + gap_x),
+                    (ch - col_h) / 2.0 + (i - col * rows) as f32 * (h + gap_y),
+                )
+            })
+            .collect();
+        return placed(spots);
+    }
 
     let spots = (0..count)
         .map(|i| {
             let row = i / cols;
             let in_row = cols.min(count - row * cols);
-            let row_w = in_row as f32 * w + (in_row as f32 - 1.0) * gap;
+            let row_w = in_row as f32 * w + (in_row as f32 - 1.0) * gap_x;
             let x0 = (cw - row_w) / 2.0;
             (
-                x0 + (i - row * cols) as f32 * (w + gap),
-                y0 + row as f32 * (h + gap),
+                x0 + (i - row * cols) as f32 * (w + gap_x),
+                y0 + row as f32 * (h + gap_y),
             )
         })
         .collect();
-    (video_w, spots)
+    placed(spots)
 }
 
 fn edge(
-    kind: LayoutKind,
-    count: usize,
+    layout: &SlotLayout,
+    lines: &Lines,
     slot_size: f32,
     card: &Card,
-    gap: f32,
+    (gap_x, gap_y): (f32, f32),
     margin: f32,
 ) -> Spots {
     let (cw, ch) = CANVAS;
-    let horizontal = kind.is_row();
+    let kind = layout.kind;
+    let count = lines.count;
+    let horizontal = !lines.stacked;
+    // Between the slots of a line, and between lines.
+    let turned = |(x, y): (f32, f32)| if horizontal { (x, y) } else { (y, x) };
+    let (gap, between) = turned((gap_x, gap_y));
     // Never let a slot exceed the usable area in either direction.
     let (avail_w, avail_h) = (cw - 2.0 * margin, ch - 2.0 * margin);
     let mut video_w = slot_size
@@ -879,42 +1356,76 @@ fn edge(
         let (w, h) = card.size(video_w);
         let (unit, cross) = if horizontal { (w, h) } else { (h, w) };
         // (A hair of slack: auto size fills the span exactly.)
-        let per_line = (((span + gap + 0.01) / (unit + gap)).floor() as usize).max(1);
-        let lines = count.div_ceil(per_line) as f32;
-        if lines * cross + (lines - 1.0) * gap <= cross_avail + 0.01 || video_w < 8.0 {
+        let per_line = (((span + gap + 0.01) / (unit + gap)).floor() as usize).clamp(1, lines.long);
+        let n = count.div_ceil(per_line);
+        let deep = n as f32 * cross + (n as f32 - 1.0) * between;
+        let fits = deep <= cross_avail + 0.01 && lines.most.is_none_or(|m| n <= m);
+        if fits || video_w < 8.0 {
             break (per_line, unit, cross);
         }
-        video_w *= 0.97;
+        video_w = (video_w - 1.0).floor();
     };
-    let main_len = if horizontal { cw } else { ch };
+    let rows = count.div_ceil(per_line);
+    let longest = per_line.min(count);
+    // At the left or right a row keeps to its half, unless it is already past.
+    let half = horizontal && kind.spot().0 != 1 && (layout.auto_size || layout.auto_gap_x);
+    let used = longest as f32 * unit + (longest as f32 - 1.0) * gap;
+    let along_span = if half {
+        (cw / 2.0 - margin).max(used)
+    } else {
+        span
+    };
+    let (room_x, room_y) = {
+        let along = room_between(along_span, unit, longest);
+        let across = room_between(cross_avail, cross, rows);
+        if horizontal {
+            (along, across)
+        } else {
+            (across, along)
+        }
+    };
+    let (gaps, gap_max) = spread(layout, (gap_x, gap_y), [room_x, room_y]);
+    let (gap, between) = turned(gaps);
+    let (main_len, cross_len) = if horizontal { (cw, ch) } else { (ch, cw) };
+    let (col, row) = kind.spot();
+    let (along, across) = if horizontal { (col, row) } else { (row, col) };
+    let n = rows as f32;
+    let deep = n * cross + (n - 1.0) * between;
 
     let spots = (0..count)
         .map(|i| {
             let line = i / per_line;
             let in_line = per_line.min(count - line * per_line);
             let line_len = in_line as f32 * unit + (in_line as f32 - 1.0) * gap;
-            // Corner rows start at their corner; the rest are centred.
-            let start = match kind {
-                LayoutKind::TopLeft | LayoutKind::BottomLeft => margin,
-                LayoutKind::TopRight | LayoutKind::BottomRight => main_len - margin - line_len,
-                _ => (main_len - line_len) / 2.0,
+            // From the edge they are at, or centred.
+            let start = match along {
+                0 => margin,
+                1 => (main_len - line_len) / 2.0,
+                _ => main_len - margin - line_len,
             };
             let main = start + (i - line * per_line) as f32 * (unit + gap);
-            let offset = line as f32 * (cross + gap);
-            match kind {
-                LayoutKind::Bottom | LayoutKind::BottomLeft | LayoutKind::BottomRight => {
-                    (main, ch - margin - cross - offset)
-                }
-                LayoutKind::Top | LayoutKind::TopLeft | LayoutKind::TopRight => {
-                    (main, margin + offset)
-                }
-                LayoutKind::Left => (margin + offset, main),
-                LayoutKind::Right => (cw - margin - cross - offset, main),
-                LayoutKind::Grid => unreachable!("grid handled separately"),
+            let offset = line as f32 * (cross + between);
+            let side = match across {
+                0 => margin + offset,
+                1 => (cross_len - deep) / 2.0 + offset,
+                _ => cross_len - margin - cross - offset,
+            };
+            match horizontal {
+                true => (main, side),
+                false => (side, main),
             }
         })
         .collect();
-    (video_w, spots)
+    Spots {
+        video_w,
+        spots,
+        gap: gaps,
+        gap_max,
+        lines: match horizontal {
+            true => [longest, rows],
+            false => [rows, longest],
+        },
+    }
 }
 
 #[cfg(test)]
@@ -922,6 +1433,24 @@ mod tests {
     use super::*;
 
     const EPS: f32 = 0.01;
+
+    #[test]
+    fn names_past_a_corner_go_where_they_fit() {
+        let mut l = SlotLayout::default();
+        l.put_name(NamePos::TopLeft, true);
+        assert_eq!(l.name_strip(), Some(Side::Top));
+        l.name_vertical = true;
+        l.put_name(NamePos::TopLeft, true);
+        assert_eq!(l.name_strip(), Some(Side::Left));
+        // As far from the edge as before.
+        l.name_x = 9.0;
+        l.put_name(NamePos::Right, true);
+        assert_eq!((l.name_x, l.name_y), (9.0, 0.0));
+        l.put_name(NamePos::Center, true);
+        assert_eq!(l.name_strip(), Some(Side::Bottom));
+        l.put_name(NamePos::Center, false);
+        assert_eq!((l.name_strip(), l.name_pos), (None, NamePos::Center));
+    }
 
     #[test]
     fn name_spots_map_to_the_grid() {
@@ -947,7 +1476,8 @@ mod tests {
             kind,
             auto_size: false,
             slot_size: size,
-            gap: 10.0,
+            gap_x: 10.0,
+            gap_y: 10.0,
             margin: 20.0,
             aspect,
             ..SlotLayout::default()
@@ -990,14 +1520,27 @@ mod tests {
         p.slots.iter().map(|s| s.card).collect()
     }
 
+    /// Names `gap` from the edge they are past, or from those they are in.
+    fn spaced(l: SlotLayout, gap: f32) -> SlotLayout {
+        let (pos, side) = (l.name_pos, l.name_side);
+        let mut l = SlotLayout {
+            name_pos: NamePos::TopLeft,
+            name_side: NameSide::Inside,
+            name_y: gap,
+            ..l
+        };
+        l.move_name(pos, side);
+        l
+    }
+
     fn outside(pos: NamePos, kind: LayoutKind) -> SlotLayout {
-        SlotLayout {
+        let l = SlotLayout {
             name_pos: pos,
             name_side: NameSide::Outside,
             name_px: 20.0,
-            name_gap: 10.0,
             ..layout(kind, 200.0, Aspect::SQUARE)
-        }
+        };
+        spaced(l, 10.0)
     }
 
     const PLAIN: FrameEdges = FrameEdges {
@@ -1036,10 +1579,10 @@ mod tests {
 
     #[test]
     fn bigger_names_push_neighbours_further() {
-        let gap = |px: f32, name_gap: f32| {
+        let gap = |px: f32, name_y: f32| {
             let l = SlotLayout {
                 name_px: px,
-                name_gap,
+                name_y,
                 ..outside(NamePos::Bottom, LayoutKind::Left)
             };
             let p = arrange(&l, 2, &Around::default());
@@ -1054,7 +1597,7 @@ mod tests {
     fn names_beside_a_slot_take_the_widest_names_width() {
         let l = outside(NamePos::Right, LayoutKind::Bottom);
         let around = Around {
-            name_width: 90.0,
+            name_len: 90.0,
             frame: None,
         };
         let p = arrange(&l, 3, &around);
@@ -1068,26 +1611,23 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_wraps_the_name_too() {
+    fn a_frame_goes_around_the_video_alone() {
         for pos in [NamePos::Top, NamePos::Bottom, NamePos::Left, NamePos::Right] {
             let l = outside(pos, LayoutKind::Bottom);
-            let around = Around {
-                name_width: 80.0,
+            let bare = Around {
+                name_len: 80.0,
+                frame: None,
+            };
+            let framed = Around {
                 frame: Some(PLAIN.into()),
+                ..bare
             };
-            let p = arrange(&l, 2, &around);
+            let p = arrange(&l, 2, &framed);
+            // Names keep the place they have without one.
+            assert_eq!(p.slots, arrange(&l, 2, &bare).slots);
             let s = &p.slots[0];
-            assert_eq!(s.frame, s.card);
-            assert!(within(&s.video, &s.card) && within(&s.name, &s.card));
-            assert!(p.split.is_none());
-            // Text, its gap on both sides and the border fill the strip.
-            let side = l.name_strip().unwrap();
-            let (strip, border, text) = if side.is_vertical() {
-                (s.card.h - s.video.h, 0.05 * s.card.h, 26.0)
-            } else {
-                (s.card.w - s.video.w, 0.05 * s.card.w, 80.0)
-            };
-            assert!((strip - (text + 20.0 + border)).abs() < EPS);
+            assert_eq!(s.frame, s.video);
+            assert!(p.split.is_none() && p.stretch < 1.01);
         }
     }
 
@@ -1095,7 +1635,7 @@ mod tests {
     fn a_name_plate_lines_up_with_the_video() {
         let l = outside(NamePos::Bottom, LayoutKind::Bottom);
         let around = Around {
-            name_width: 80.0,
+            name_len: 80.0,
             frame: Some(PLATE.into()),
         };
         let p = arrange(&l, 2, &around);
@@ -1103,12 +1643,57 @@ mod tests {
         assert!(split.vertical);
         assert!((split.from - 0.8).abs() < 1e-5);
         assert!((s.card.y + split.to * s.card.h - s.video.bottom()).abs() < EPS);
-        // The name is in the middle of the plate.
-        let mid = s.name.y + s.name.h / 2.0;
-        assert!((mid - (s.video.bottom() + s.card.bottom()) / 2.0).abs() < EPS);
         // The plate is at the bottom: names above get an ordinary border.
         let l = outside(NamePos::Top, LayoutKind::Bottom);
         assert!(arrange(&l, 2, &around).split.is_none());
+    }
+
+    #[test]
+    fn a_ring_over_a_name_plate_stays_round() {
+        let mut l = outside(NamePos::Bottom, LayoutKind::Bottom);
+        l.shape = SlotShape::Circle;
+        let around = |bottom| Around {
+            name_len: 80.0,
+            frame: Some(FrameInfo {
+                ratio: 0.8,
+                ..FrameEdges { bottom, ..PLAIN }.into()
+            }),
+        };
+        // The plate is the last 20%, with or without a border above it.
+        for bottom in [0.2, 0.25] {
+            let p = arrange(&l, 2, &around(bottom));
+            assert!((p.split.unwrap().from - 0.8).abs() < 1e-5);
+            assert!(p.stretch < 1.01, "{}", p.stretch);
+        }
+    }
+
+    #[test]
+    fn names_slide_from_the_video_to_the_end_of_the_plate() {
+        let around = Around {
+            name_len: 50.0,
+            frame: Some(PLATE.into()),
+        };
+        let at = |pos, gap| {
+            let l = SlotLayout {
+                name_y: gap,
+                ..outside(pos, LayoutKind::Left)
+            };
+            arrange(&l, 1, &around)
+        };
+        let close = at(NamePos::Bottom, 0.0);
+        let s = close.slots[0];
+        assert!((s.name.y - s.video.bottom()).abs() < EPS);
+        assert!((s.name.h - 26.0).abs() < EPS);
+        let (_, room) = close.name_range[1];
+        assert!(room > 1.0);
+        // The plate stays as it is, and names end at its border.
+        let far = at(NamePos::Bottom, 100.0);
+        assert_eq!(far.slots[0].card, s.card);
+        assert!((far.slots[0].name.y - s.video.bottom() - room).abs() < EPS);
+        let border = s.card.bottom() - far.slots[0].name.bottom();
+        assert!((border - 0.05 * 200.0).abs() < EPS, "{border}");
+        // Only plates have an end.
+        assert_eq!(at(NamePos::Top, 0.0).name_range[1], (0.0, NAME_GAP_MAX));
     }
 
     /// A picture as an image AI draws them: a lot hangs from the top.
@@ -1134,16 +1719,18 @@ mod tests {
             let l = SlotLayout {
                 slot_size: size,
                 name_px: px,
-                name_gap: gap,
+                name_y: gap,
                 ..outside(NamePos::Bottom, LayoutKind::Left)
             };
             let around = Around {
-                name_width: 0.0,
+                name_len: 0.0,
                 frame: Some(DRAWN),
             };
             let p = arrange(&l, 3, &around);
             assert!(p.stretch < 1.3, "{size} {px}: {}", p.stretch);
             assert!(p.slots[0].name.h > px, "room for the text");
+            // Just as drawn, however far the name is.
+            assert!((p.slots[0].card.h * 0.2 - p.slots[0].card.h + size).abs() < 0.1 * size);
         }
         // Text too big for the plate still gets its room.
         let l = SlotLayout {
@@ -1151,7 +1738,7 @@ mod tests {
             ..outside(NamePos::Bottom, LayoutKind::Left)
         };
         let around = Around {
-            name_width: 0.0,
+            name_len: 0.0,
             frame: Some(DRAWN),
         };
         let p = arrange(&l, 2, &around);
@@ -1161,7 +1748,7 @@ mod tests {
     #[test]
     fn faces_are_framed_where_the_frame_leaves_them_visible() {
         let around = Around {
-            name_width: 0.0,
+            name_len: 0.0,
             frame: Some(DRAWN),
         };
         let mut l = outside(NamePos::Bottom, LayoutKind::Left);
@@ -1188,7 +1775,7 @@ mod tests {
                 &l,
                 2,
                 &Around {
-                    name_width: 80.0,
+                    name_len: 80.0,
                     frame: Some(FrameInfo::from(frame)),
                 },
             )
@@ -1203,36 +1790,162 @@ mod tests {
     #[test]
     fn names_inside_keep_their_distance_from_the_border() {
         let mut l = outside(NamePos::BottomLeft, LayoutKind::Bottom);
-        l.name_side = NameSide::Inside;
+        l.move_name(NamePos::BottomLeft, NameSide::Inside);
+        assert_eq!((l.name_x, l.name_y), (10.0, 10.0));
         let bare = arrange(&l, 1, &Around::default()).slots[0];
         assert!((bare.name.x - bare.video.x - 10.0).abs() < EPS);
         assert!((bare.video.bottom() - bare.name.bottom() - 10.0).abs() < EPS);
         let around = Around {
-            name_width: 0.0,
+            name_len: 0.0,
             frame: Some(PLAIN.into()),
         };
         let framed = arrange(&l, 1, &around).slots[0];
         assert!((framed.name.x - framed.video.x - 20.0).abs() < EPS);
-        // A gap with no room left for the text gives way.
-        l.name_gap = 100.0;
-        let tight = arrange(&l, 1, &around).slots[0];
-        assert!(within(&tight.name, &tight.video) && tight.name.h > 25.0);
+        // Across and down on their own, as far as the text finds room.
+        l.name_y = 500.0;
+        let tight = arrange(&l, 1, &around);
+        let (s, [_, (_, most)]) = (tight.slots[0], tight.name_range);
+        assert!(within(&s.name, &s.video) && (s.name.h - 26.0).abs() < EPS);
+        assert!((s.name.x - framed.name.x).abs() < EPS);
+        assert!((most - (180.0 - 26.0)).abs() < EPS);
+    }
+
+    #[test]
+    fn names_go_beside_the_corners_too() {
+        let around = Around {
+            name_len: 80.0,
+            frame: None,
+        };
+        let mut l = outside(NamePos::TopLeft, LayoutKind::Bottom);
+        assert_eq!(l.name_strip(), Some(Side::Top));
+        l.move_name(NamePos::TopLeft, NameSide::Beside);
+        assert_eq!((l.name_x, l.name_y), (10.0, 0.0));
+        assert_eq!(l.name_strip(), Some(Side::Left));
+        let p = arrange(&l, 1, &around);
+        let s = p.slots[0];
+        // Against the video, at its top.
+        assert_eq!(p.align, (2, 0));
+        assert!((s.name.right() + 10.0 - s.video.x).abs() < EPS);
+        assert!((s.name.y - s.video.y).abs() < EPS);
+        l.name_pos = NamePos::BottomRight;
+        assert_eq!(l.name_strip(), Some(Side::Right));
+        assert_eq!(arrange(&l, 1, &around).align, (0, 2));
+        // There is nothing beside the middle of the top and the bottom.
+        l.name_pos = NamePos::Top;
+        assert_eq!(l.name_strip(), Some(Side::Top));
+        // On a plate it keeps off the frame's ends.
+        l.name_pos = NamePos::TopLeft;
+        let around = Around {
+            frame: Some(FrameEdges { left: 0.3, ..PLAIN }.into()),
+            ..around
+        };
+        let p = arrange(&l, 1, &around);
+        let s = p.slots[0];
+        assert!(p.align == (2, 0) && s.name.y > s.card.y + 15.0);
+    }
+
+    #[test]
+    fn centred_names_move_both_ways() {
+        let around = Around {
+            name_len: 80.0,
+            frame: None,
+        };
+        let at = |x: f32| {
+            let mut l = outside(NamePos::Bottom, LayoutKind::Bottom);
+            l.name_x = x;
+            arrange(&l, 1, &around)
+        };
+        let middle = at(0.0).slots[0].name;
+        assert_eq!(at(0.0).name_range[0], (-60.0, 60.0));
+        assert!((at(25.0).slots[0].name.x - middle.x - 25.0).abs() < EPS);
+        assert!((at(-90.0).slots[0].name.x - middle.x + 60.0).abs() < EPS);
+        // Moving to a corner keeps the distance below, and starts at its side.
+        let mut l = outside(NamePos::Bottom, LayoutKind::Bottom);
+        l.name_x = 25.0;
+        l.move_name(NamePos::BottomLeft, NameSide::Outside);
+        assert_eq!((l.name_x, l.name_y), (0.0, 10.0));
+        l.move_name(NamePos::Left, NameSide::Inside);
+        assert_eq!((l.name_x, l.name_y), (10.0, 0.0));
+    }
+
+    #[test]
+    fn names_written_downwards_need_height() {
+        let len = name_length("가나다", 20.0, true);
+        assert_eq!(len, 63.0);
+        assert_eq!(letters(" 가👨‍👩‍👧 "), ["가", "👨‍👩‍👧"]);
+        let around = Around {
+            name_len: len,
+            frame: None,
+        };
+        let down = |pos| SlotLayout {
+            name_vertical: true,
+            ..outside(pos, LayoutKind::Bottom)
+        };
+        let s = arrange(&down(NamePos::Bottom), 1, &around).slots[0];
+        assert!((s.card.h - 200.0 - 10.0 - 63.0).abs() < EPS);
+        let s = arrange(&down(NamePos::Left), 1, &around).slots[0];
+        assert!((s.card.w - 200.0 - 10.0 - 26.0).abs() < EPS);
+    }
+
+    #[test]
+    fn rows_and_columns_keep_to_their_limits() {
+        // How many share the first one's row and column.
+        let shape = |l: &SlotLayout, count: usize| {
+            let r = compute(l, count);
+            assert_eq!(r.len(), count);
+            inside_canvas(&r);
+            no_overlap(&r);
+            let row = r.iter().filter(|a| (a.y - r[0].y).abs() < 1.0).count();
+            let col = r.iter().filter(|a| (a.x - r[0].x).abs() < 1.0).count();
+            (row, col, r[0].w)
+        };
+        let with = |kind, auto_size, max_x, max_y| SlotLayout {
+            auto_size,
+            max_x,
+            max_y,
+            ..layout(kind, 200.0, Aspect::SQUARE)
+        };
+        for auto in [true, false] {
+            let corner = with(LayoutKind::TopLeft, auto, Some(3), None);
+            let (row, col, _) = shape(&corner, 6);
+            assert_eq!((row, col), (3, 2));
+            let left = with(LayoutKind::Left, auto, None, Some(2));
+            let (row, col, _) = shape(&left, 6);
+            assert_eq!((row, col), (3, 2));
+            // Two are too few rows: the rows' own limit counts.
+            let both = with(LayoutKind::TopLeft, auto, Some(2), Some(1));
+            assert_eq!(shape(&both, 6).0, 2);
+            let grid = with(LayoutKind::Grid, auto, Some(2), None);
+            assert_eq!(shape(&grid, 6), (2, 3, shape(&grid, 6).2));
+            let grid = with(LayoutKind::Grid, auto, None, Some(1));
+            assert_eq!(shape(&grid, 4).0, 4);
+        }
+        // One line rather than two, if need be with smaller slots.
+        let (_, lines, small) = shape(&with(LayoutKind::Left, false, Some(1), None), 7);
+        assert!(lines == 7 && small < 200.0);
+        // More lines are for bigger slots.
+        let one = shape(&with(LayoutKind::Bottom, true, None, None), 12);
+        let two = shape(&with(LayoutKind::Bottom, true, None, Some(2)), 12);
+        assert!(one.0 == 12 && two.0 < 12 && two.2 > one.2 * 1.4);
     }
 
     #[test]
     fn cards_fit_the_canvas_in_every_arrangement() {
         for kind in LayoutKind::BOARD {
-            for pos in NamePos::ALL {
+            let sides = [NameSide::Outside, NameSide::Beside];
+            let spots = NamePos::ALL.into_iter().flat_map(|p| sides.map(|s| (p, s)));
+            for (pos, name_side) in spots {
                 for auto in [true, false] {
                     for frame in [None, Some(PLAIN.into()), Some(PLATE.into())] {
                         for (count, px) in [(1, 24.0), (5, 60.0), (12, 24.0)] {
                             let l = SlotLayout {
                                 auto_size: auto,
                                 name_px: px,
+                                name_side,
                                 ..outside(pos, kind)
                             };
                             let around = Around {
-                                name_width: name_width("깽깽이.", px),
+                                name_len: name_width("깽깽이.", px),
                                 frame,
                             };
                             let p = arrange(&l, count, &around);
@@ -1254,6 +1967,7 @@ mod tests {
     fn name_widths_are_estimated_on_the_safe_side() {
         assert!(name_width("깽깽이.", 20.0) >= 65.0);
         assert!(name_width("abc", 20.0) < name_width("ABC", 20.0));
+        assert!(name_width("#", 20.0) > name_width(".", 20.0));
         assert_eq!(name_width("", 20.0), 0.0);
     }
 
@@ -1313,6 +2027,164 @@ mod tests {
         for s in &r {
             assert!((s.w - r[0].w).abs() < EPS);
             assert!((s.w / s.h - 16.0 / 9.0).abs() < 0.001);
+        }
+    }
+
+    /// Everything on the canvas and nothing over each other.
+    fn sound(p: &Placement, what: &str) {
+        for (i, a) in p.slots.iter().enumerate() {
+            let a = a.card;
+            let inside = a.x >= 23.9 && a.y >= 23.9 && a.right() <= 1896.1 && a.bottom() <= 1056.1;
+            assert!(inside, "{what}: {a:?}");
+            for b in &p.slots[i + 1..] {
+                let b = b.card;
+                let apart = a.right() <= b.x + 0.1
+                    || b.right() <= a.x + 0.1
+                    || a.bottom() <= b.y + 0.1
+                    || b.bottom() <= a.y + 0.1;
+                assert!(apart, "{what}: {a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_most_there_can_be_stays_on_the_canvas() {
+        let none = Around::default();
+        for kind in LayoutKind::BOARD {
+            for count in [1, 2, 3, 5, 8, 16] {
+                for auto_size in [true, false] {
+                    let l = SlotLayout {
+                        auto_size,
+                        margin: 24.0,
+                        ..layout(kind, 200.0, Aspect::SQUARE)
+                    };
+                    let what = format!("{kind:?} {count} {auto_size}");
+                    let now = arrange(&l, count, &none);
+                    sound(&now, &what);
+                    let size = now.slots[0].video.w;
+                    let lines = |far: fn(&Rect) -> f32| {
+                        let mut all: Vec<i32> = cards(&now).iter().map(|c| far(c) as i32).collect();
+                        all.sort();
+                        all.dedup_by(|a, b| (*a - *b).abs() < 2);
+                        all.len()
+                    };
+                    // (The last line of a grid is centred, off the others.)
+                    if kind != LayoutKind::Grid {
+                        let across = [lines(|c| c.x), lines(|c| c.y)];
+                        assert!(now.lines[0] <= across[0], "{what}");
+                        assert!(now.lines[1] <= across[1], "{what}");
+                    }
+                    assert!(now.lines[0] * now.lines[1] >= count, "{what}");
+
+                    // Spread out: the slots stay as big as they were.
+                    let wide = SlotLayout {
+                        auto_gap_x: true,
+                        auto_gap_y: true,
+                        ..l.clone()
+                    };
+                    let spread = arrange(&wide, count, &none);
+                    sound(&spread, &format!("{what} spread"));
+                    assert!(spread.slots[0].video.w >= size - 0.1, "{what}");
+                    assert!(spread.gap[0] >= 10.0 && spread.gap[1] >= 10.0, "{what}");
+
+                    // As far as the fields go.
+                    for axis in 0..2 {
+                        let mut most = l.clone();
+                        *[&mut most.gap_x, &mut most.gap_y][axis] = now.gap_max[axis].floor();
+                        let p = arrange(&most, count, &none);
+                        sound(&p, &format!("{what} gap {axis}"));
+                        if !auto_size {
+                            assert!((p.slots[0].video.w - size).abs() < 0.1, "{what} {axis}");
+                        }
+                    }
+
+                    // The widest slots there can be, and not one pixel more.
+                    let most = size_max(&l, count, &none).floor();
+                    let at = |slot_size| {
+                        let l = SlotLayout {
+                            auto_size: false,
+                            slot_size,
+                            ..l.clone()
+                        };
+                        arrange(&l, count, &none)
+                    };
+                    sound(&at(most), &format!("{what} size"));
+                    assert!(
+                        (at(most).slots[0].video.w - most).abs() < 0.1,
+                        "{what} {most}"
+                    );
+                    assert!(
+                        at(most + 2.0).slots[0].video.w < most + 1.5,
+                        "{what} {most}"
+                    );
+
+                    // Space set for a few is no trouble for many.
+                    let far = SlotLayout {
+                        gap_x: 1500.0,
+                        gap_y: 800.0,
+                        ..l
+                    };
+                    sound(&arrange(&far, count, &none), &format!("{what} far"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spread_out_slots_reach_both_ends() {
+        let l = SlotLayout {
+            auto_gap_x: true,
+            margin: 24.0,
+            ..layout(LayoutKind::Bottom, 200.0, Aspect::SQUARE)
+        };
+        let v = cards(&arrange(&l, 3, &Around::default()));
+        assert!((v[0].x - 24.0).abs() < EPS && (v[2].right() - 1896.0).abs() < EPS);
+        assert!((v[1].x - v[0].right() - (v[2].x - v[1].right())).abs() < EPS);
+    }
+
+    #[test]
+    fn names_are_as_big_as_the_longest_fits() {
+        let l = SlotLayout {
+            name_pos: NamePos::Bottom,
+            ..layout(LayoutKind::Bottom, 200.0, Aspect::SQUARE)
+        };
+        let px = |name: &'static str, f: fn(&SlotLayout, &str) -> f32| f(&l, name);
+        let most = |l: &SlotLayout, n: &str| name_px_max(l, 3, None, &|px| name_width(n, px));
+        let auto = |l: &SlotLayout, n: &str| name_px_auto(l, 3, None, &|px| name_width(n, px));
+        let long = "아주아주긴닉네임";
+        assert!(name_width(long, px(long, most)) <= 200.5);
+        assert!(name_width(long, px(long, most) + 1.0) > 200.0);
+        assert_eq!(px(long, auto), px(long, most));
+        // A short one would go over the face.
+        assert!(px("톰", most) > 90.0);
+        assert!(px("톰", auto) * NAME_LINE <= 200.0 * NAME_AUTO_TALL);
+    }
+
+    #[test]
+    fn distances_along_x_and_y_are_apart() {
+        for kind in [LayoutKind::Grid, LayoutKind::Bottom, LayoutKind::Right] {
+            for auto_size in [false, true] {
+                let l = SlotLayout {
+                    auto_size,
+                    gap_x: 30.0,
+                    gap_y: 6.0,
+                    max_x: Some(3),
+                    max_y: Some(3),
+                    ..layout(kind, 200.0, Aspect::SQUARE)
+                };
+                let v = cards(&arrange(&l, 9, &Around::default()));
+                let next = |from: &Rect, to: &Rect| (to.x - from.right(), to.y - from.bottom());
+                let beside = (v.iter().flat_map(|a| v.iter().map(move |b| (a, b))))
+                    .filter(|(a, b)| (a.y - b.y).abs() < EPS && b.x > a.x)
+                    .map(|(a, b)| next(a, b).0)
+                    .fold(f32::INFINITY, f32::min);
+                let below = (v.iter().flat_map(|a| v.iter().map(move |b| (a, b))))
+                    .filter(|(a, b)| (a.x - b.x).abs() < EPS && b.y > a.y)
+                    .map(|(a, b)| next(a, b).1)
+                    .fold(f32::INFINITY, f32::min);
+                assert!((beside - 30.0).abs() < EPS, "{kind:?} {auto_size} {beside}");
+                assert!((below - 6.0).abs() < EPS, "{kind:?} {auto_size} {below}");
+            }
         }
     }
 
@@ -1396,6 +2268,52 @@ mod tests {
     }
 
     #[test]
+    fn slots_stand_or_lie_wherever_they_are() {
+        for kind in LayoutKind::BOARD {
+            for stacked in [true, false] {
+                for count in [1, 3, 5, 12] {
+                    let l = SlotLayout {
+                        stacked: Some(stacked),
+                        ..layout(kind, 200.0, Aspect::SQUARE)
+                    };
+                    let r = compute(&l, count);
+                    inside_canvas(&r);
+                    no_overlap(&r);
+                    if count == 3 && kind != LayoutKind::Grid {
+                        let same = |a: f32, b: f32| (a - b).abs() < EPS;
+                        assert!(r.iter().all(|s| match stacked {
+                            true => same(s.x, r[0].x),
+                            false => same(s.y, r[0].y),
+                        }));
+                        // At the edges they are named after.
+                        let (col, row) = kind.spot();
+                        let end = r.last().unwrap();
+                        assert!(col != 0 || same(r[0].x, 20.0), "{kind:?}");
+                        assert!(col != 2 || same(end.right(), 1900.0), "{kind:?}");
+                        assert!(row != 0 || same(r[0].y, 20.0), "{kind:?}");
+                        assert!(row != 2 || same(end.bottom(), 1060.0), "{kind:?}");
+                    }
+                }
+            }
+        }
+        // A grid is filled column by column.
+        let mut l = layout(LayoutKind::Grid, 200.0, Aspect::SQUARE);
+        l.stacked = Some(true);
+        let r = compute(&l, 4);
+        assert!((r[0].x - r[1].x).abs() < EPS && r[0].y < r[1].y);
+    }
+
+    #[test]
+    fn corners_keep_the_direction() {
+        let mut l = layout(LayoutKind::TopLeft, 200.0, Aspect::SQUARE);
+        assert!(!l.is_stacked());
+        l.stacked = Some(true);
+        assert!(l.moved_to(LayoutKind::BottomRight).is_stacked());
+        assert!(!l.moved_to(LayoutKind::Bottom).is_stacked());
+        assert!(l.moved_to(LayoutKind::Left).is_stacked());
+    }
+
+    #[test]
     fn corner_rows_start_at_their_corner() {
         let l = layout(LayoutKind::TopRight, 200.0, Aspect::SQUARE);
         let r = compute(&l, 3);
@@ -1435,15 +2353,16 @@ mod tests {
         let l: SlotLayout =
             serde_json::from_str(r#"{"name_side":"outside","name_size":"large"}"#).unwrap();
         assert_eq!(l.name_side, NameSide::Outside);
-        assert_eq!((l.name_px, l.name_gap), (24.0, 12.0));
+        assert_eq!((l.name_px, l.name_y), (24.0, 12.0));
         assert_eq!(l.name_weight, NameWeight::Bold, "as names were before");
+        assert_eq!(l.name_outline, None);
     }
 
     #[test]
     fn older_saved_layouts_still_load() {
         // A preset as saved before shapes and names existed.
         let old = r#"{"id":"talk-grid","name":"토크 그리드","orientation":"landscape",
-            "kind":"grid","slot_size":300.0,"gap":16.0,"margin":40.0,"aspect":{"w":1,"h":1}}"#;
+            "kind":"grid","slot_size":300.0,"gap_x":16.0,"gap_y":16.0,"margin":40.0,"aspect":{"w":1,"h":1}}"#;
         let l: SlotLayout = serde_json::from_str(old).unwrap();
         assert_eq!(l.kind, LayoutKind::Grid);
         assert_eq!(l.shape, SlotShape::Rect);

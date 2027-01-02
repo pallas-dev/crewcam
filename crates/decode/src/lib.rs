@@ -13,7 +13,7 @@ mod mf;
 mod nv12;
 
 #[cfg(windows)]
-pub use gpu::GpuDevice;
+pub use gpu::{GpuDevice, nv12, open_shared, shared_nv12};
 
 pub use nv12::{Nv12, PixelRect, nv12_crop_to_bgra, nv12_to_bgra_scaled};
 use thiserror::Error;
@@ -24,6 +24,9 @@ use thiserror::Error;
 pub struct GpuFrame<'a> {
     pub texture: &'a windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     pub subresource: u32,
+    /// What the texture is on.
+    pub device: &'a windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    pub context: &'a windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     /// Visible size (the texture may be larger, e.g. 1088 rows).
     pub width: u32,
     pub height: u32,
@@ -76,7 +79,7 @@ impl Decoder {
         #[cfg(windows)]
         {
             Ok(Self {
-                inner: mf::MfDecoder::new(None)?,
+                inner: mf::MfDecoder::new(None, true)?,
                 want_preview: false,
                 preview_width: preview_width.max(16),
             })
@@ -96,7 +99,18 @@ impl Decoder {
         gpu: std::sync::Arc<GpuDevice>,
     ) -> Result<Self, DecodeError> {
         Ok(Self {
-            inner: mf::MfDecoder::new(Some(gpu))?,
+            inner: mf::MfDecoder::new(Some(gpu), true)?,
+            want_preview: false,
+            preview_width: preview_width.max(16),
+        })
+    }
+
+    /// Decoder that leaves the GPU alone, for broadcasts beyond what its
+    /// video decoder can keep up with.
+    #[cfg(windows)]
+    pub fn software(preview_width: u32) -> Result<Self, DecodeError> {
+        Ok(Self {
+            inner: mf::MfDecoder::new(None, false)?,
             want_preview: false,
             preview_width: preview_width.max(16),
         })

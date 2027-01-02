@@ -15,7 +15,7 @@ use windows::Win32::System::Threading::{
     WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW,
+    ASFW_ANY, AllowSetForegroundWindow, IsIconic, IsWindowVisible, SW_HIDE, SW_RESTORE, SW_SHOW,
     SetForegroundWindow, ShowWindow,
 };
 use windows::core::HSTRING;
@@ -92,6 +92,12 @@ pub fn hide(hwnd: isize) {
     unsafe {
         let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
     }
+}
+
+/// Whether the window is on the desktop: neither hidden nor minimized.
+pub fn in_sight(hwnd: isize) -> bool {
+    let h = HWND(hwnd as *mut _);
+    unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
 }
 
 /// Brings the window back in front, restored if it was minimized.

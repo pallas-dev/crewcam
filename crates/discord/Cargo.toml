@@ -1,0 +1,28 @@
+[package]
+name = "crewcam-discord"
+description = "Who is speaking in the user's Discord voice channel, for crewcam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls", "gzip"] }
+
+[dependencies.windows]
+version = "0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_System_Pipes",
+]
+
+# The stand-in for Discord serves a pipe.
+[dev-dependencies.windows]
+version = "0.62.2"
+features = ["Win32_Storage_FileSystem", "Win32_System_IO"]

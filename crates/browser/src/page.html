@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>crewcam</title>
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
+p { position: fixed; inset: 0; margin: auto; height: 1.5em; text-align: center;
+    font: 28px "Malgun Gothic", sans-serif; color: #fff; text-shadow: 0 0 6px #000; }
+</style>
+</head>
+<body>
+<canvas width="1920" height="1080"></canvas>
+<script>
+"use strict";
+const KEY = 1, BLANK = 2;
+const canvas = document.querySelector("canvas");
+const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: false });
+const stats = window.stats = { received: 0, decoded: 0, drawn: 0, dropped: 0, connects: 0, error: "" };
+
+function complain(text) {
+  const p = document.createElement("p");
+  p.textContent = text;
+  document.body.append(p);
+  stats.error = text;
+}
+
+// Colors in the upper half, alpha in the lower one.
+const program = gl && (() => {
+  const p = gl.createProgram();
+  const add = (type, text) => {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, "#version 300 es\nprecision highp float;" + text);
+    gl.compileShader(s);
+    gl.attachShader(p, s);
+  };
+  add(gl.VERTEX_SHADER, `out vec2 at; void main() {
+    at = vec2(gl_VertexID == 1 ? 2. : 0., gl_VertexID == 2 ? 2. : 0.);
+    gl_Position = vec4(at.x * 2. - 1., 1. - at.y * 2., 0, 1); }`);
+  add(gl.FRAGMENT_SHADER, `in vec2 at; out vec4 color; uniform sampler2D video; void main() {
+    float edge = .5 / float(textureSize(video, 0).y);
+    vec3 c = texture(video, vec2(at.x, min(at.y * .5, .5 - edge))).rgb;
+    float a = texture(video, vec2(at.x, max(.5 + at.y * .5, .5 + edge))).g;
+    a = clamp((a - .012) / .976, 0., 1.);
+    color = vec4(min(c, a), a); }`);
+  gl.linkProgram(p);
+  gl.useProgram(p);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR);
+  for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+  return p;
+})();
+
+// Decoded pictures wait here for the screen: one or two, to even out arrival.
+const waiting = [];
+let playing = false, since = 0;
+// Decode on the processor.
+let soft = false;
+
+function clear() {
+  for (const f of waiting.splice(0)) f.close();
+  playing = false;
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+}
+
+function draw(now) {
+  requestAnimationFrame(draw);
+  if (!waiting.length) { playing = false; return; }
+  if (!playing && waiting.length < 2 && performance.now() - since < 40) return;
+  playing = true;
+  while (waiting.length > 3) { waiting.shift().close(); stats.dropped++; }
+  const f = waiting.shift();
+  const w = f.displayWidth, h = f.displayHeight >> 1;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f);
+  f.close();
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  stats.drawn++;
+}
+
+// "avc1.PPCCLL" out of the SPS.
+function codec(data) {
+  for (let i = 0; i + 6 < data.length; i++)
+    if (!data[i] && !data[i + 1] && data[i + 2] === 1 && (data[i + 3] & 31) === 7)
+      return "avc1." + [4, 5, 6].map(k => data[i + k].toString(16).padStart(2, "0")).join("");
+}
+
+async function watch() {
+  const stop = new AbortController();
+  let decoder, count = 0;
+  const open = name => {
+    decoder = new VideoDecoder({
+      output: f => { stats.decoded++; if (!waiting.length) since = performance.now(); waiting.push(f);
+        // Nothing is drawn while the source is out of sight.
+        if (waiting.length > 6) { waiting.shift().close(); stats.dropped++; } },
+      error: e => { stats.error = String(e); stop.abort(); },
+    });
+    decoder.configure({ codec: name, optimizeForLatency: true,
+      hardwareAcceleration: soft ? "prefer-software" : "no-preference",
+      colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false } });
+  };
+  // crewcam says something at least once a second.
+  let quiet = setTimeout(() => stop.abort(), 5000);
+  try {
+    stats.connects++;
+    const reader = (await fetch("/stream", { signal: stop.signal, cache: "no-store" })).body.getReader();
+    let parts = [], have = 0;
+    const take = n => {
+      const whole = new Uint8Array(n);
+      for (let at = 0; at < n;) {
+        const p = parts[0], k = Math.min(p.length, n - at);
+        whole.set(p.subarray(0, k), at);
+        at += k;
+        if (k === p.length) parts.shift(); else parts[0] = p.subarray(k);
+      }
+      have -= n;
+      return whole;
+    };
+    let head = null;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      clearTimeout(quiet);
+      quiet = setTimeout(() => stop.abort(), 5000);
+      parts.push(value);
+      have += value.length;
+      for (;;) {
+        if (!head) {
+          if (have < 12) break;
+          const v = new DataView(take(12).buffer);
+          head = { size: v.getUint32(0, true), flags: v.getUint32(4, true) };
+        }
+        if (have < head.size) break;
+        const data = take(head.size), key = !!(head.flags & KEY);
+        if (head.flags & BLANK) clear();
+        head = null;
+        if (!data.length) continue;
+        stats.received++;
+        if (key) {
+          const name = codec(data);
+          if (name && (!decoder || decoder.name !== name)) { decoder?.close(); open(name); decoder.name = name; }
+        }
+        if (!decoder) continue;
+        if (decoder.decodeQueueSize > 30) {
+          // With many broadcasts coming in, crewcam keeps the GPU's decoder
+          // busy; the processor has time for this one.
+          soft = true;
+          throw new Error("decoder is behind");
+        }
+        decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: count++ * 16667, data }));
+      }
+    }
+  } catch (e) {
+    if (e.name !== "AbortError") stats.error = String(e);
+  } finally {
+    clearTimeout(quiet);
+    stop.abort();
+    if (decoder && decoder.state !== "closed") decoder.close();
+    clear();
+    setTimeout(watch, 1000);
+  }
+}
+
+if (!gl || !("VideoDecoder" in window)) {
+  complain("crewcam: 이 프로그램의 브라우저 소스 미지원 · Spout2 사용");
+} else {
+  canvas.addEventListener("webglcontextlost", () => setTimeout(() => location.reload(), 1000));
+  requestAnimationFrame(draw);
+  watch();
+}
+</script>
+</body>
+</html>

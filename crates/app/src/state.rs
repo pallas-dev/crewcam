@@ -1,8 +1,9 @@
 //! Persisted editor state: `%APPDATA%\crewcam\state.json`.
 
 use crate::theme::ThemeMode;
+use crewcam_art::{EffectPreset, FramePreset, Scene};
 use crewcam_layout::{
-    SlotLayout,
+    LightStyle, LightStyles, Motion, SlotLayout,
     order::{SortMode, Source},
 };
 use serde::{Deserialize, Serialize};
@@ -25,8 +26,6 @@ pub struct Saved {
     /// Receive video for live sources through the SOOP Grid agent.
     pub receive: bool,
     pub face_size: FaceSize,
-    /// Sharpening of the output video.
-    pub sharpen: Sharpen,
     /// Publish the composited canvas as a Spout2 sender for OBS.
     pub spout: bool,
     /// Priority region per source: x, y, w, h normalized to its video frame.
@@ -35,15 +34,44 @@ pub struct Saved {
     pub fixed: HashSet<String>,
     /// Don't switch to a face that just popped up (a video donation), or to
     /// one seen next to the followed one (a collab guest).
-    pub ignore_pop_ups: bool,
-    pub ignore_guests: bool,
+    #[serde(alias = "ignore_pop_ups")]
+    pub ignore_others: bool,
     /// Kind of faces to look for per source; [`Faces::default`] when missing.
     pub faces: HashMap<String, Faces>,
-    /// Don't show the how-to when starting.
-    pub skip_guide: bool,
-    /// PNG laid over every slot: crewcam's own copy, see [`crate::frame`].
+    /// Laid over every slot: a built-in frame, or else the user's (crewcam's
+    /// copy of it, see [`crate::gallery`]).
+    pub frame_preset: Option<FramePreset>,
     pub frame: Option<PathBuf>,
+    /// Likewise, what slots show without a face if the layout says a picture.
+    pub scene: Option<Scene>,
+    pub picture: Option<PathBuf>,
+    /// What slots of those speaking on Discord are lit with, and the colour.
+    pub effects: LightStyles,
+    /// Pictures shown on them too: crewcam's, and the user's.
+    pub effect_pictures: Vec<EffectPreset>,
+    pub own_effects: Vec<PathBuf>,
+    pub light_color: u32,
+    /// How those slots move.
+    pub motion: Motion,
+    /// The user's own Discord application, see [`crewcam_discord`].
+    pub discord_app: Option<String>,
+    /// Who the broadcasters are on Discord, where the user said so.
+    pub voices: HashMap<String, Voice>,
+    /// The tour of the window was shown.
+    pub toured: bool,
 }
+
+/// The Discord user the user picked for a source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Voice {
+    /// `None`: nobody, also not by name.
+    pub id: Option<String>,
+    /// Their name then, for while they are not in the channel.
+    pub name: String,
+}
+
+/// Discord's green, a little brighter.
+pub const LIGHT_COLOR: u32 = 0x3BE37F;
 
 impl Default for Saved {
     fn default() -> Self {
@@ -54,16 +82,24 @@ impl Default for Saved {
             theme: ThemeMode::System,
             next_seq: 0,
             receive: true,
-            face_size: FaceSize::Medium,
-            sharpen: Sharpen::default(),
+            face_size: FaceSize::default(),
             spout: true,
             regions: HashMap::new(),
             fixed: HashSet::new(),
-            ignore_pop_ups: true,
-            ignore_guests: true,
+            ignore_others: true,
             faces: HashMap::new(),
-            skip_guide: false,
+            frame_preset: None,
             frame: None,
+            scene: None,
+            picture: None,
+            effects: LightStyle::default().into(),
+            effect_pictures: Vec::new(),
+            own_effects: Vec::new(),
+            light_color: LIGHT_COLOR,
+            motion: Motion::default(),
+            discord_app: None,
+            voices: HashMap::new(),
+            toured: false,
         }
     }
 }
@@ -100,66 +136,50 @@ impl Faces {
     }
 }
 
-/// How big the face is in a face-following crop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FaceSize {
-    /// More shoulders and background.
-    Small,
-    #[default]
-    Medium,
-    /// Close-up.
-    Large,
+/// How big the face is in a face-following crop: 100 is the usual size.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SavedFaceSize")]
+pub struct FaceSize(f32);
+
+/// Smallest (shoulders and background) and biggest (close-up).
+const FACE_SIZE_RANGE: (f32, f32) = (50.0, 200.0);
+
+impl Default for FaceSize {
+    fn default() -> Self {
+        Self(100.0)
+    }
 }
 
 impl FaceSize {
-    pub const ALL: [FaceSize; 3] = [FaceSize::Small, FaceSize::Medium, FaceSize::Large];
+    pub fn new(percent: f32) -> Self {
+        Self(percent.round().clamp(FACE_SIZE_RANGE.0, FACE_SIZE_RANGE.1))
+    }
+
+    pub fn percent(self) -> f32 {
+        self.0
+    }
 
     /// Face box height as a fraction of the crop height.
     pub fn face_height(self) -> f32 {
-        match self {
-            FaceSize::Small => 0.24,
-            FaceSize::Medium => 0.34,
-            FaceSize::Large => 0.46,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            FaceSize::Small => "작게",
-            FaceSize::Medium => "보통",
-            FaceSize::Large => "크게",
-        }
+        0.34 * self.0 / 100.0
     }
 }
 
-/// Sharpening of the output, mostly for webcams enlarged to fill a slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Sharpen {
-    Off,
-    Low,
-    #[default]
-    High,
+/// Older versions had three sizes by name.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedFaceSize {
+    Percent(f32),
+    Name(String),
 }
 
-impl Sharpen {
-    pub const ALL: [Sharpen; 3] = [Sharpen::Off, Sharpen::Low, Sharpen::High];
-
-    /// Strength handed to the compositor, 0 (off) to 1.
-    pub fn amount(self) -> f32 {
-        match self {
-            Sharpen::Off => 0.0,
-            Sharpen::Low => 0.3,
-            Sharpen::High => 1.0,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Sharpen::Off => "끄기",
-            Sharpen::Low => "약하게",
-            Sharpen::High => "강하게",
+impl From<SavedFaceSize> for FaceSize {
+    fn from(saved: SavedFaceSize) -> Self {
+        match saved {
+            SavedFaceSize::Percent(p) => Self::new(p),
+            SavedFaceSize::Name(n) if n == "small" => Self::new(70.0),
+            SavedFaceSize::Name(n) if n == "large" => Self::new(135.0),
+            SavedFaceSize::Name(_) => Self::default(),
         }
     }
 }
@@ -231,6 +251,34 @@ fn parse(text: &str) -> serde_json::Result<Saved> {
             obj.insert("layout".into(), p.clone());
         }
     }
+    // One distance between slots, both ways.
+    if let Some(layout) = v.get_mut("layout").and_then(Value::as_object_mut)
+        && let Some(gap) = layout.remove("gap")
+    {
+        for axis in ["gap_x", "gap_y"] {
+            layout.entry(axis).or_insert_with(|| gap.clone());
+        }
+    }
+    // And one distance for names, also where they are centred.
+    if let Some(layout) = v.get_mut("layout").and_then(Value::as_object_mut)
+        && !layout.contains_key("name_y")
+        && let Some(gap) = layout.remove("name_gap").and_then(|g| g.as_f64())
+    {
+        let mut l: SlotLayout = serde_json::from_value(Value::Object(layout.clone()))?;
+        (l.name_x, l.name_y) = (gap as f32, gap as f32);
+        l.move_name(l.name_pos, l.name_side);
+        layout.insert("name_x".into(), l.name_x.into());
+        layout.insert("name_y".into(), l.name_y.into());
+    }
+    // There used to be one light, switched on and off.
+    if let Some(obj) = v.as_object_mut()
+        && !obj.contains_key("effects")
+        && let Some(style) = obj.remove("light_style")
+    {
+        let on = obj.get("light") != Some(&Value::Bool(false));
+        let styles = if on { vec![style] } else { Vec::new() };
+        obj.insert("effects".into(), styles.into());
+    }
     serde_json::from_value(v)
 }
 
@@ -294,17 +342,94 @@ mod tests {
     }
 
     #[test]
-    fn renamed_sources_and_the_guide_choice_persist() {
+    fn one_distance_between_slots_becomes_two() {
+        let read = |layout: &str| {
+            let l = parse(&format!(r#"{{"layout":{{{layout}}}}}"#))
+                .unwrap()
+                .layout;
+            (l.gap_x, l.gap_y)
+        };
+        assert_eq!(read(r#""gap":4.0"#), (4.0, 4.0));
+        assert_eq!(read(r#""gap_x":30.0,"gap_y":0.0"#), (30.0, 0.0));
+    }
+
+    #[test]
+    fn one_name_distance_becomes_two() {
+        let read = |pos: &str, side: &str| {
+            let text = format!(
+                r#"{{"layout":{{"name_pos":"{pos}","name_side":"{side}","name_gap":8.0}}}}"#
+            );
+            let l = parse(&text).unwrap().layout;
+            (l.name_x, l.name_y)
+        };
+        assert_eq!(read("bottom", "outside"), (0.0, 8.0));
+        assert_eq!(read("bottom_left", "outside"), (0.0, 8.0));
+        assert_eq!(read("left", "outside"), (8.0, 0.0));
+        assert_eq!(read("top_right", "inside"), (8.0, 8.0));
+        assert_eq!(read("bottom", "inside"), (0.0, 8.0));
+    }
+
+    #[test]
+    fn older_face_settings_carry_over() {
+        let size = |json: &str| parse(json).unwrap().face_size.percent();
+        assert_eq!(size(r#"{"face_size":"small"}"#), 70.0);
+        assert_eq!(size(r#"{"face_size":"medium","sharpen":"low"}"#), 100.0);
+        assert_eq!(size(r#"{"face_size":"large"}"#), 135.0);
+        assert_eq!(size(r#"{"face_size":85.0}"#), 85.0);
+        assert_eq!(size(r#"{"face_size":9000}"#), 200.0);
+        // The usual size is what it was.
+        assert_eq!(FaceSize::default().face_height(), 0.34);
+
+        let old = r#"{"ignore_pop_ups":false,"ignore_guests":true}"#;
+        assert!(!parse(old).unwrap().ignore_others);
+        assert!(parse("{}").unwrap().ignore_others);
+    }
+
+    #[test]
+    fn the_one_light_becomes_the_list_of_effects() {
+        let effects = |json: &str| parse(json).unwrap().effects;
+        assert_eq!(
+            effects(r#"{"light_style":"wave"}"#),
+            LightStyle::Wave.into()
+        );
+        assert!(effects(r#"{"light":false,"light_style":"wave"}"#).is_empty());
+        assert!(effects(r#"{"effects":[],"light_style":"wave"}"#).is_empty());
+
+        let s = Saved {
+            effects: vec![LightStyle::Glow, LightStyle::Wave].into(),
+            effect_pictures: vec![EffectPreset::Hearts],
+            own_effects: vec!["C:/e/a.png".into()],
+            ..Default::default()
+        };
+        let back = parse(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(
+            (back.effects, &back.effect_pictures, &back.own_effects),
+            (s.effects, &s.effect_pictures, &s.own_effects)
+        );
+    }
+
+    #[test]
+    fn chosen_pictures_persist() {
+        let mut s = parse(r#"{"frame":"C:/f/a.png"}"#).unwrap();
+        assert_eq!((s.frame_preset, s.frame.is_some()), (None, true));
+        s.frame_preset = Some(FramePreset::Neon);
+        s.scene = Some(Scene::Coffee);
+        s.face_size = FaceSize::new(115.0);
+        let back = parse(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.frame_preset, Some(FramePreset::Neon));
+        assert_eq!(back.scene, Some(Scene::Coffee));
+        assert_eq!(back.face_size.percent(), 115.0);
+    }
+
+    #[test]
+    fn renamed_sources_persist() {
         let old = r#"{"sources":[{"id":"abc","name":"abc","live":true,"added_seq":1,"visible":true}],"offline":"keep"}"#;
         let mut s = parse(old).unwrap();
         assert!(!s.sources[0].renamed);
-        assert!(!s.skip_guide);
         s.sources[0].name = "민교".into();
         s.sources[0].renamed = true;
-        s.skip_guide = true;
         let back = parse(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.sources[0].name, "민교");
         assert!(back.sources[0].renamed);
-        assert!(back.skip_guide);
     }
 }

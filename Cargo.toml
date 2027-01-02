@@ -7,12 +7,15 @@ members = [
     "crates/decode",
     "crates/face",
     "crates/output",
+    "crates/browser",
+    "crates/art",
+    "crates/discord",
     "crates/app",
 ]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 repository = "https://github.com/pallas-dev/crewcam"
@@ -23,6 +26,9 @@ crewcam-source-soop = { path = "crates/source-soop" }
 crewcam-decode = { path = "crates/decode" }
 crewcam-face = { path = "crates/face" }
 crewcam-output = { path = "crates/output" }
+crewcam-browser = { path = "crates/browser" }
+crewcam-art = { path = "crates/art" }
+crewcam-discord = { path = "crates/discord" }
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -38,6 +44,10 @@ opt-level = 3
 
 # Detector input preparation is a per-pixel loop too.
 [profile.dev.package.crewcam-face]
+opt-level = 3
+
+# Drawing the built-in frames too.
+[profile.dev.package.crewcam-art]
 opt-level = 3
 
 # So is examining a frame picture.

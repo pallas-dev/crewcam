@@ -1,0 +1,13 @@
+[package]
+name = "crewcam-art"
+description = "Frames and pictures crewcam comes with, drawn to fit the slots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
